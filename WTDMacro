@@ -1,0 +1,3225 @@
+--!nocheck
+-- TTD Macro Hub — stage 1
+-- Запись базовых действий + Hybrid-плейбек (деньги + задержка) + авто-скип + голос/ready.
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local GuiService = game:GetService("GuiService")
+
+-- Авто-экзекут часто стартует ДО того, как игрок загрузился, и хаб падает.
+-- Ждём персонажа, PlayerGui, Remotes и данные, иначе выходим без ошибки.
+local function hubWaitPlayer()
+    local lp = Players.LocalPlayer
+    if not lp then
+        local ok, res = pcall(function() return Players:WaitForChild("LocalPlayer", 30) end)
+        if not ok or not res then return false end
+        lp = res
+    end
+
+    local char = lp.Character
+    if not char then
+        local ok, res = pcall(function() return lp:WaitForChild("Character", 30) end)
+        if not ok or not res then return false end
+        char = res
+    end
+    if not char:FindFirstChild("HumanoidRootPart") then
+        local ok = pcall(function() char:WaitForChild("HumanoidRootPart", 30) end)
+        if not ok then return false end
+    end
+
+    if not lp:FindFirstChild("PlayerGui") then
+        local ok = pcall(function() lp:WaitForChild("PlayerGui", 30) end)
+        if not ok then return false end
+    end
+
+    if not RS:FindFirstChild("Remotes") then
+        local ok = pcall(function() RS:WaitForChild("Remotes", 30) end)
+        if not ok then return false end
+    end
+
+    -- DataLibrary может грузиться дольше; ждём максимум 15с и не виснем
+    local dataReady = false
+    task.spawn(function()
+        pcall(function()
+            local DL = require(RS.SharedModules.Libraries.DataLibrary)
+            DL.ReturnAllData()
+        end)
+        dataReady = true
+    end)
+    local t0 = os.clock()
+    while not dataReady and os.clock() - t0 < 15 do task.wait(0.1) end
+
+    return true
+end
+
+if not hubWaitPlayer() then
+    warn("[HUB] игрок не загрузился за отведённое время — выход")
+    return
+end
+
+if getgenv().__TTD_HUB and getgenv().__TTD_HUB.Destroy then
+    pcall(getgenv().__TTD_HUB.Destroy)
+end
+
+local lp = Players.LocalPlayer
+
+local HUB = {
+    version = "stage2",
+    alive = true,
+    solved = 0,
+    wrong = 0,
+    stats = { placed = 0, upgraded = 0, sold = 0, skipped = 0, errors = 0 },
+}
+getgenv().__TTD_HUB = HUB
+
+---------------------------------------------------------------------
+-- настройки
+---------------------------------------------------------------------
+
+local cfg = {
+    difficulty = "Hard",
+    speed = "1.5x",           -- не менять | 1x | 1.5x | 2x
+    autoVote = true,
+    autoReady = true,
+    autoLobby = false,
+    autoPlay = false,         -- авто-запуск выбранного макроса на новом матче
+    afterMatch = "Rejoin",    -- None | Lobby | Rejoin
+    map = "Invaded City",
+
+    skipMode = "auto",        -- auto | macro | off
+    skipExcept = {},          -- [wave] = true
+
+    jitterPos = 0.6,          -- стады; 0.45–0.78 безопасно
+    jitterRot = 2,            -- градусы
+    delayMin = 0.9,
+    delayMax = 1.3,
+    hesitation = true,
+
+    recordMove = true,        -- писать движение персонажа в макрос
+    playMove = true,          -- повторять движение при плейбеке
+    moveStep = 4,             -- минимальный шаг между точками, стады
+
+    loot = false,
+    lootRadius = 8,           -- оставлено для совместимости (лут берём любой)
+    autoAbilities = true,     -- Auto-Use для башен с абилками
+
+    equipped = nil,           -- экипированный макрос
+    configName = "default",
+    autoSave = true,
+    autoLoad = true,
+
+    webhookOn = false,        -- отправлять события в Discord webhook
+    webhookUrl = "",          -- URL вебхука
+    webhookEvents = "all",    -- all | match | record
+    autoExec = true,          -- встроенный авто-экзекут (копия хаба в autoexec)
+    autoEquipUnits = true,    -- авто-экипировка юнитов, нужных макросу
+}
+
+local MACRO_DIR = "TTD_Macros"
+local WINDUI_CACHE = "TTD_WindUI.lua"
+local WINDUI_URL = "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"
+
+---------------------------------------------------------------------
+-- утилиты
+---------------------------------------------------------------------
+
+local logLines = {}
+local function log(...)
+    local parts = {}
+    for i = 1, select("#", ...) do
+        parts[i] = tostring(select(i, ...))
+    end
+    local line = table.concat(parts, " ")
+    table.insert(logLines, line)
+    if #logLines > 200 then table.remove(logLines, 1) end
+    print("[HUB] " .. line)
+end
+
+local function rnd(a, b)
+    return a + math.random() * (b - a)
+end
+
+local function chance(p)
+    return math.random() < p
+end
+
+local notify = function(title, content)
+    log(title .. ": " .. tostring(content))
+end
+
+---------------------------------------------------------------------
+-- вебхуки (Discord)
+---------------------------------------------------------------------
+
+local Webhook = { last = nil }
+
+local function httpRequest(opts)
+    local fn = (syn and syn.request) or http_request or (http and http.request) or request
+    if type(fn) ~= "function" then return nil, "нет HTTP-функции исполнителя" end
+    local ok, res = pcall(fn, opts)
+    if not ok then return nil, tostring(res) end
+    return res
+end
+
+function Webhook.event(kind)
+    if cfg.webhookEvents ~= "all" and cfg.webhookEvents ~= kind then return false end
+    return true
+end
+
+function Webhook.send(title, desc, fields, color)
+    if not cfg.webhookOn then return false, "выключено" end
+    local url = tostring(cfg.webhookUrl or "")
+    if url == "" or not url:find("http", 1, true) then return false, "URL не задан" end
+
+    local payload = {
+        username = "TTD Hub",
+        embeds = { {
+            title = tostring(title or "TTD Hub"),
+            description = tostring(desc or ""),
+            color = color or 5793266,
+            fields = fields or {},
+            footer = { text = "TTD Macro Hub" },
+        } },
+    }
+    local ok, body = pcall(function() return HttpService:JSONEncode(payload) end)
+    if not ok then return false, "encode: " .. tostring(body) end
+
+    local res, err = httpRequest({
+        Url = url,
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = body,
+    })
+    if not res then
+        Webhook.last = "err: " .. tostring(err)
+        log("webhook fail:", err)
+        return false, err
+    end
+    Webhook.last = "ok " .. tostring(res.StatusCode or "?")
+    log("webhook ->", tostring(res.StatusCode))
+    return true, res.StatusCode
+end
+
+---------------------------------------------------------------------
+-- хранилище
+---------------------------------------------------------------------
+
+local Storage = { memory = {}, disk = true }
+
+local function ensureDir()
+    if not Storage.disk then return end
+    pcall(function() makefolder(MACRO_DIR) end)
+end
+
+local function macroPath(name)
+    return MACRO_DIR .. "/" .. name .. ".json"
+end
+
+local function saveMacro(name, data)
+    local ok, json = pcall(function() return HttpService:JSONEncode(data) end)
+    if not ok then log("save encode failed:", json) return false end
+    Storage.memory[name] = json
+    if Storage.disk then
+        ensureDir()
+        local wok = pcall(function() writefile(macroPath(name), json) end)
+        if not wok then
+            Storage.disk = false
+            log("диск недоступен — макрос только в памяти")
+        end
+    end
+    return true
+end
+
+local function loadMacro(name)
+    local json = Storage.memory[name]
+    if not json and Storage.disk then
+        pcall(function() json = readfile(macroPath(name)) end)
+    end
+    if not json then return nil end
+    local ok, data = pcall(function() return HttpService:JSONDecode(json) end)
+    if not ok then return nil end
+    return data
+end
+
+local function listMacros()
+    local names, seen = {}, {}
+    if Storage.disk then
+        local ok, files = pcall(function() return listfiles(MACRO_DIR) end)
+        if ok and type(files) == "table" then
+            for _, f in ipairs(files) do
+                local base = tostring(f):match("([^/\\]+)%.json$")
+                if base and not seen[base] then
+                    seen[base] = true
+                    table.insert(names, base)
+                end
+            end
+        end
+    end
+    for k in pairs(Storage.memory) do
+        if not seen[k] then seen[k] = true; table.insert(names, k) end
+    end
+    table.sort(names)
+    return names
+end
+
+local function deleteMacro(name)
+    Storage.memory[name] = nil
+    if Storage.disk then
+        pcall(function() delfile(macroPath(name)) end)
+    end
+end
+
+-- какие юниты используются в макросе (по Place-действиям)
+local function macroUnits(name)
+    local data = loadMacro(name or cfg.equipped or "")
+    if not data or type(data.Actions) ~= "table" then return {} end
+    local counts, order = {}, {}
+    for _, a in ipairs(data.Actions) do
+        if a.Kind == "Place" and a.Unit then
+            if not counts[a.Unit] then order[#order + 1] = a.Unit end
+            counts[a.Unit] = (counts[a.Unit] or 0) + 1
+        end
+    end
+    table.sort(order)
+    local list = {}
+    for _, u in ipairs(order) do list[#list + 1] = { unit = u, count = counts[u] } end
+    return list
+end
+
+local function macroUnitsText(name)
+    local list = macroUnits(name)
+    if #list == 0 then return "нет Place-действий" end
+    local parts = {}
+    for _, e in ipairs(list) do
+        parts[#parts + 1] = string.format("%s ×%d", e.unit, e.count)
+    end
+    return table.concat(parts, ", ")
+end
+
+---------------------------------------------------------------------
+-- конфиги
+---------------------------------------------------------------------
+
+local CONFIG_DIR = "TTD_Hub/Configs"
+local CONFIG_LAST = "TTD_Hub/last.txt"
+
+local function configPath(name)
+    return CONFIG_DIR .. "/" .. name .. ".json"
+end
+
+local function ensureConfigDir()
+    pcall(function() makefolder("TTD_Hub") end)
+    pcall(function() makefolder(CONFIG_DIR) end)
+end
+
+local function cfgToTable()
+    return {
+        Version = 3,
+        Difficulty = cfg.difficulty,
+        Speed = cfg.speed,
+        AutoVote = cfg.autoVote,
+        AutoReady = cfg.autoReady,
+        AutoLobby = cfg.autoLobby,
+        AutoPlay = cfg.autoPlay,
+        AfterMatch = cfg.afterMatch,
+        Map = cfg.map,
+        SkipMode = cfg.skipMode,
+        JitterPos = cfg.jitterPos,
+        JitterRot = cfg.jitterRot,
+        DelayMin = cfg.delayMin,
+        DelayMax = cfg.delayMax,
+        Hesitation = cfg.hesitation,
+        RecordMove = cfg.recordMove,
+        PlayMove = cfg.playMove,
+        MoveStep = cfg.moveStep,
+        Loot = cfg.loot,
+        LootRadius = cfg.lootRadius,
+        AutoAbilities = cfg.autoAbilities,
+        Equipped = cfg.equipped,
+        ConfigName = cfg.configName,
+        AutoSave = cfg.autoSave,
+        AutoLoad = cfg.autoLoad,
+        WebhookOn = cfg.webhookOn,
+        WebhookUrl = cfg.webhookUrl,
+        WebhookEvents = cfg.webhookEvents,
+        AutoExec = cfg.autoExec,
+        AutoEquipUnits = cfg.autoEquipUnits,
+    }
+end
+
+local function applyConfig(t)
+    if type(t) ~= "table" then return false end
+    local function s(v, def) return type(v) == "string" and v or def end
+    local function b(v, def) return type(v) == "boolean" and v or def end
+    local function n(v, def) return type(v) == "number" and v or def end
+
+    cfg.difficulty = s(t.Difficulty, cfg.difficulty)
+    cfg.speed = s(t.Speed, cfg.speed)
+    cfg.autoVote = b(t.AutoVote, cfg.autoVote)
+    cfg.autoReady = b(t.AutoReady, cfg.autoReady)
+    cfg.autoLobby = b(t.AutoLobby, cfg.autoLobby)
+    cfg.autoPlay = b(t.AutoPlay, cfg.autoPlay)
+    cfg.afterMatch = s(t.AfterMatch, cfg.afterMatch)
+    cfg.map = s(t.Map, cfg.map)
+    cfg.skipMode = s(t.SkipMode, cfg.skipMode)
+    cfg.jitterPos = math.clamp(n(t.JitterPos, cfg.jitterPos), 0, 3)
+    cfg.jitterRot = math.clamp(n(t.JitterRot, cfg.jitterRot), 0, 30)
+    cfg.delayMin = math.clamp(n(t.DelayMin, cfg.delayMin), 0, 10)
+    cfg.delayMax = math.clamp(n(t.DelayMax, cfg.delayMax), 0, 10)
+    if cfg.delayMax < cfg.delayMin then cfg.delayMax = cfg.delayMin end
+    cfg.hesitation = b(t.Hesitation, cfg.hesitation)
+    cfg.recordMove = b(t.RecordMove, cfg.recordMove)
+    cfg.playMove = b(t.PlayMove, cfg.playMove)
+    cfg.moveStep = math.clamp(n(t.MoveStep, cfg.moveStep), 1, 20)
+    cfg.loot = b(t.Loot, cfg.loot)
+    cfg.lootRadius = math.clamp(n(t.LootRadius, cfg.lootRadius), 5, 200)
+    cfg.autoAbilities = b(t.AutoAbilities, cfg.autoAbilities)
+    cfg.equipped = s(t.Equipped, cfg.equipped)
+    cfg.autoSave = b(t.AutoSave, cfg.autoSave)
+    cfg.autoLoad = b(t.AutoLoad, cfg.autoLoad)
+    cfg.webhookOn = b(t.WebhookOn, cfg.webhookOn)
+    cfg.webhookUrl = s(t.WebhookUrl, cfg.webhookUrl)
+    cfg.webhookEvents = s(t.WebhookEvents, cfg.webhookEvents)
+    cfg.autoExec = b(t.AutoExec, cfg.autoExec)
+    cfg.autoEquipUnits = b(t.AutoEquipUnits, cfg.autoEquipUnits)
+    return true
+end
+
+local function saveConfig(name)
+    name = tostring(name or cfg.configName or "default")
+    if name == "" then name = "default" end
+    cfg.configName = name
+    ensureConfigDir()
+    local ok, json = pcall(function() return HttpService:JSONEncode(cfgToTable()) end)
+    if not ok then log("config encode failed:", json) return false end
+    local wok = pcall(function() writefile(configPath(name), json) end)
+    if not wok then log("config write failed:", name) return false end
+    pcall(function() writefile(CONFIG_LAST, name) end)
+    return true
+end
+
+local function loadConfig(name)
+    local txt
+    local ok = pcall(function() txt = readfile(configPath(name)) end)
+    if not ok or type(txt) ~= "string" then return false end
+    local okd, data = pcall(function() return HttpService:JSONDecode(txt) end)
+    if not okd then return false end
+    cfg.configName = name
+    local applied = applyConfig(data)
+    if applied then pcall(function() writefile(CONFIG_LAST, name) end) end
+    return applied
+end
+
+local function listConfigs()
+    local names, seen = {}, {}
+    local ok, files = pcall(function() return listfiles(CONFIG_DIR) end)
+    if ok and type(files) == "table" then
+        for _, f in ipairs(files) do
+            local base = tostring(f):match("([^/\\]+)%.json$")
+            if base and not seen[base] then seen[base] = true; table.insert(names, base) end
+        end
+    end
+    table.sort(names)
+    return names
+end
+
+local function deleteConfig(name)
+    pcall(function() delfile(configPath(name)) end)
+end
+
+local savePending = false
+local function markDirty()
+    if not cfg.autoSave then return end
+    if savePending then return end
+    savePending = true
+    task.delay(0.8, function()
+        savePending = false
+        saveConfig(cfg.configName)
+    end)
+end
+
+-- авто-загрузка конфига на старте
+do
+    local last
+    pcall(function() last = readfile(CONFIG_LAST) end)
+    if type(last) == "string" then last = (last:gsub("%s+$", "")) end
+    if last and last ~= "" then
+        local txt
+        pcall(function() txt = readfile(configPath(last)) end)
+        local data
+        if type(txt) == "string" then
+            pcall(function() data = HttpService:JSONDecode(txt) end)
+        end
+        local allow = not (type(data) == "table" and data.AutoLoad == false)
+        if allow then
+            if loadConfig(last) then log("конфиг загружен:", last) end
+        else
+            cfg.configName = last
+        end
+    else
+        pcall(function() loadConfig("default") end)
+    end
+end
+
+---------------------------------------------------------------------
+-- игра
+---------------------------------------------------------------------
+
+local Remotes = RS:WaitForChild("Remotes", 30)
+local Functions = Remotes and Remotes:FindFirstChild("Functions")
+local Events = Remotes and Remotes:FindFirstChild("Events")
+
+local function getCash()
+    local ls = lp:FindFirstChild("leaderstats")
+    local c = ls and ls:FindFirstChild("Cash")
+    return c and c.Value or 0
+end
+
+local function getWave()
+    local gc = workspace:FindFirstChild("GameConfig")
+    local w = gc and gc:FindFirstChild("Wave")
+    return w and w.Value or 0
+end
+
+local function matchStartedAt()
+    return workspace:GetAttribute("MatchStartedAt")
+end
+
+local function serverNow()
+    local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
+    return ok and t or os.clock()
+end
+
+local TowerManager
+local function getTowerManager()
+    if TowerManager then return TowerManager end
+    local ok, m = pcall(require, RS.SharedModules.Global.TowerManager_CLIENT)
+    if ok and m then TowerManager = m end
+    return TowerManager
+end
+
+-- текущая экипировка (слоты лобби), из DataLibrary
+local DataLib
+local function getDataLib()
+    if DataLib then return DataLib end
+    local ok, m = pcall(require, RS.SharedModules.Libraries.DataLibrary)
+    if ok and m then DataLib = m end
+    return DataLib
+end
+
+local LevelGates
+local function getLevelGates()
+    if LevelGates then return LevelGates end
+    local ok, m = pcall(require, RS.SharedModules.Global.GuiManager.LevelGates)
+    if ok and m then LevelGates = m end
+    return LevelGates
+end
+
+-- сколько слотов доступно на текущем уровне (4 на 8 ур., растёт с уровнем)
+local function getSlotLimit()
+    local dl = getDataLib()
+    local level = 1
+    if dl then
+        local ok, lv = pcall(function() return dl.ReturnDataValue("Level") end)
+        if ok and type(lv) == "number" then level = lv end
+    end
+    local lg = getLevelGates()
+    if lg and type(lg.ReturnSlotLimit) == "function" then
+        local ok, n = pcall(function() return lg.ReturnSlotLimit(level) end)
+        if ok and type(n) == "number" then return n end
+    end
+    return 4
+end
+
+local function currentLoadout()
+    local dl = getDataLib()
+    if not dl then return {} end
+    local ok, eq = pcall(function() return dl.ReturnDataValue("EquippedUnits") end)
+    if not ok or type(eq) ~= "table" then return {} end
+    local slots = {}
+    for slot, v in pairs(eq) do
+        local unit = tostring(v):match("^([^:]+)") or tostring(v)
+        slots[#slots + 1] = { slot = tonumber(slot) or slot, unit = unit }
+    end
+    table.sort(slots, function(a, b) return tostring(a.slot) < tostring(b.slot) end)
+    return slots
+end
+
+local function currentLoadoutText()
+    local slots = currentLoadout()
+    if #slots == 0 then return "нет данных" end
+    local parts = {}
+    for _, e in ipairs(slots) do
+        parts[#parts + 1] = tostring(e.slot) .. ":" .. e.unit
+    end
+    return table.concat(parts, ", ")
+end
+
+-- ищем ремоут экипировки: в лобби это InventoryAction, в матче его нет
+local function findEquipRemote()
+    local rem = Remotes
+    if not rem then return nil end
+    local ev = rem:FindFirstChild("Events")
+    local inv = ev and ev:FindFirstChild("InventoryAction")
+    if inv then return inv end
+    local pats = { "equipunit", "setequip", "equippedunits", "setunit", "loadout", "equip" }
+    for _, folder in ipairs(rem:GetChildren()) do
+        for _, c in ipairs(folder:GetChildren()) do
+            local low = c.Name:lower()
+            for _, p in ipairs(pats) do
+                if low:find(p, 1, true) then return c end
+            end
+        end
+    end
+    return nil
+end
+
+local EquipState = { last = nil, maxSlots = 6 }
+
+local function unitBaseName(entry)
+    return tostring(entry):match("^([^:]+)") or tostring(entry)
+end
+
+-- индекс юнита в UnitInventory по имени (1-based), с приоритетом уже экипированного экземпляра
+local function findInventoryIndex(name, invList, equippedSet)
+    local fallback
+    for i, entry in ipairs(invList) do
+        local s = tostring(entry)
+        if unitBaseName(s) == name then
+            if equippedSet[s] then return i end
+            if not fallback then fallback = i end
+        end
+    end
+    return fallback
+end
+
+local function equipUnitsForMacro(name)
+    local list = macroUnits(name)
+    if #list == 0 then return false, "в макросе нет юнитов" end
+
+    local inv = findEquipRemote()
+    if not inv then
+        return false, "экипировка доступна только в лобби (нет InventoryAction)"
+    end
+
+    local dl = getDataLib()
+    if not dl then return false, "нет DataLibrary" end
+    local ok, invList = pcall(function() return dl.ReturnDataValue("UnitInventory") end)
+    if not ok or type(invList) ~= "table" then return false, "нет UnitInventory" end
+
+    local oke, equipped = pcall(function() return dl.ReturnDataValue("EquippedUnits") end)
+    equipped = (oke and type(equipped) == "table") and equipped or {}
+
+    local equippedSet, equippedNames, slotCount = {}, {}, 0
+    for _, v in pairs(equipped) do
+        slotCount = slotCount + 1
+        equippedSet[tostring(v)] = true
+        equippedNames[unitBaseName(v)] = true
+    end
+
+    -- чего не хватает
+    local missing, missingIndices, notOwned = {}, {}, {}
+    for _, e in ipairs(list) do
+        if not equippedNames[e.unit] then
+            local idx = findInventoryIndex(e.unit, invList, equippedSet)
+            if idx then
+                missing[#missing + 1] = e.unit
+                missingIndices[#missingIndices + 1] = idx
+            else
+                notOwned[#notOwned + 1] = e.unit
+            end
+        end
+    end
+
+    if #missing == 0 then
+        local msg = "уже экипировано: " .. macroUnitsText(name)
+        if #notOwned > 0 then msg = msg .. "; нет в инвентаре: " .. table.concat(notOwned, ", ") end
+        return true, msg
+    end
+
+    local limit = getSlotLimit()
+
+    -- если слотов хватает — добавляем только недостающих, иначе чистим и ставим всех
+    if slotCount + #missing > limit then
+        pcall(function() inv:FireServer("UnequipAll", {}) end)
+        task.wait(0.4)
+        missingIndices = {}
+        missing = {}
+        for _, e in ipairs(list) do
+            local idx = findInventoryIndex(e.unit, invList, equippedSet)
+            if idx then
+                missing[#missing + 1] = e.unit
+                missingIndices[#missingIndices + 1] = idx
+            end
+        end
+    end
+
+    -- больше нужного числа слотов всё равно не влезет
+    if #missingIndices > limit then
+        local trimmed = {}
+        for i = 1, limit do trimmed[i] = missingIndices[i] end
+        missingIndices = trimmed
+    end
+
+    local done = {}
+    for i, idx in ipairs(missingIndices) do
+        pcall(function() inv:FireServer("Equip", { TowerIndex = idx }) end)
+        done[#done + 1] = missing[i]
+        task.wait(0.2)
+    end
+
+    EquipState.last = done
+    log("авто-экипировка:", table.concat(done, ", "))
+    local msg = "экипировано: " .. table.concat(done, ", ")
+    if #notOwned > 0 then msg = msg .. "; нет в инвентаре: " .. table.concat(notOwned, ", ") end
+    if #list > limit then
+        msg = msg .. string.format("; слотов %d, макросу нужно %d", limit, #list)
+    end
+    return true, msg
+end
+
+-- план экипировки без отправки: что уже стоит, что можно поставить, чего нет
+local function equipPlan(name)
+    local list = macroUnits(name)
+    local dl = getDataLib()
+    local ok, invList = pcall(function() return dl and dl.ReturnDataValue("UnitInventory") end)
+    invList = (ok and type(invList) == "table") and invList or {}
+    local oke, equipped = pcall(function() return dl and dl.ReturnDataValue("EquippedUnits") end)
+    equipped = (oke and type(equipped) == "table") and equipped or {}
+
+    local equippedSet, equippedNames = {}, {}
+    for _, v in pairs(equipped) do
+        equippedSet[tostring(v)] = true
+        equippedNames[unitBaseName(v)] = true
+    end
+
+    local plan = {}
+    for _, e in ipairs(list) do
+        plan[#plan + 1] = {
+            unit = e.unit,
+            count = e.count,
+            index = findInventoryIndex(e.unit, invList, equippedSet),
+            equipped = equippedNames[e.unit] == true,
+        }
+    end
+    return plan
+end
+
+local function equipPlanText(name)
+    local plan = equipPlan(name)
+    if #plan == 0 then return "нет Place-действий" end
+    local parts = {}
+    for _, p in ipairs(plan) do
+        local status
+        if p.equipped then status = "стоит"
+        elseif p.index then status = "можно поставить #" .. tostring(p.index)
+        else status = "НЕТ в инвентаре" end
+        parts[#parts + 1] = string.format("%s ×%d — %s", p.unit, p.count, status)
+    end
+    return table.concat(parts, "; ")
+end
+
+-- снимок только своих башен: { [id] = { name, level, targetting, pos, rot } }
+local function snapshot()
+    local mod = getTowerManager()
+    if not mod then return {} end
+    local ok, list = pcall(function() return mod.ReturnAllTowers() end)
+    if not ok or type(list) ~= "table" then return {} end
+
+    local out = {}
+    for id, t in pairs(list) do
+        if t and t.Owner == lp and t.Model then
+            local cf = t.CFrame
+            local _, ry = cf:ToOrientation()
+            local placePrice = 0
+            local dataCfg = t.SharedDataConfig
+            if typeof(dataCfg) == "Instance" then
+                placePrice = tonumber(dataCfg:GetAttribute("PlacePrice")) or 0
+            end
+            out[id] = {
+                name = t.Name,
+                level = t.Level or 0,
+                targetting = t.Targetting or "First",
+                pos = cf.Position,
+                rot = (math.deg(ry) % 360),
+                placePrice = placePrice,
+            }
+        end
+    end
+    return out
+end
+
+-- диагностика: текст со всеми своими юнитами и их позициями
+function Webhook.units(alsoSend)
+    local list = snapshot()
+    local lines = {}
+    local n = 0
+    for _, t in pairs(list) do
+        n = n + 1
+        lines[#lines + 1] = string.format("%s ур.%d — (%.1f, %.1f, %.1f)", tostring(t.name), t.level or 0, t.pos.X, t.pos.Y, t.pos.Z)
+    end
+    table.sort(lines)
+    local text = (n > 0) and table.concat(lines, "\n") or "нет своих башен"
+
+    if alsoSend ~= false then
+        Webhook.send("Позиции юнитов (" .. n .. ")", text, {
+            { name = "Карта", value = tostring(workspace:GetAttribute("Map") or "?"), inline = true },
+            { name = "Волна", value = tostring(getWave()), inline = true },
+            { name = "Cash", value = tostring(getCash()), inline = true },
+        })
+    end
+    return text, n
+end
+
+-- цены следующего апгрейда по каждой башне (из UnitManagerUI)
+local function unitManagerList()
+    local ok, gui = pcall(function() return lp.PlayerGui.UnitManagerUI end)
+    if not ok or not gui then return nil end
+    local n = gui:FindFirstChild("Root")
+    n = n and n:FindFirstChild("Content")
+    n = n and n:FindFirstChild("Panel")
+    n = n and n:FindFirstChild("Tray")
+    n = n and n:FindFirstChild("View")
+    n = n and n:FindFirstChild("List")
+    return n
+end
+
+local function readPrices()
+    local list = unitManagerList()
+    local map = {}
+    if not list then return map end
+    for _, row in ipairs(list:GetChildren()) do
+        local up = row:FindFirstChild("Upgrade")
+        local price = up and up:FindFirstChild("Price")
+        if price and price:IsA("TextLabel") then
+            local digits = tostring(price.Text):gsub("[^%d]", "")
+            local n = tonumber(digits)
+            if n then map[row.Name] = n end
+        end
+    end
+    return map
+end
+
+---------------------------------------------------------------------
+-- AntiMacro solver
+---------------------------------------------------------------------
+
+local Captcha = { conn = nil, remote = nil }
+
+local function captchaAnswer(p)
+    if type(p) ~= "table" then return end
+    local opts = p.Options or p.options
+    local id = p.Id or p.id
+    if type(opts) ~= "table" or #opts == 0 or type(id) ~= "string" then return end
+
+    local n = #opts
+    local style = tonumber(p.Style)
+    local tone = tonumber(p.Tone)
+    local shade = tonumber(p.Shade)
+
+    local idx
+    if shade then
+        local a = (tonumber(id:sub(3, 3), 16) or 0) + (tonumber(id:sub(12, 12), 16) or 0) + 2
+        idx = (shade - 1 - (a % n)) % n + 1
+    elseif tone then
+        local h = (tonumber(id:sub(-1), 16) or 0) % n
+        idx = (tone - 1 - h) % n + 1
+    elseif style then
+        local h = (tonumber(id:sub(1, 1), 16) or 0) % 4
+        idx = (style - 1 - h) % 4 + 1
+    end
+
+    if not idx then
+        local target = p.Target or p.target
+        for i, o in ipairs(opts) do
+            if o == target or tostring(o) == tostring(target) then
+                idx = i
+                break
+            end
+        end
+    end
+
+    if not idx then
+        log("captcha: не решил", tostring(id))
+        return
+    end
+
+    local limit = tonumber(p.Seconds) or 15
+    local delay = math.min(7.0 + rnd(-0.7, 0.7), math.max(0.6, limit - 1.5))
+    if delay < 0.6 then delay = 0.6 end
+
+    task.delay(delay, function()
+        local ok = pcall(function() Captcha.remote:FireServer("Answer", id, idx) end)
+        if ok then
+            HUB.solved = HUB.solved + 1
+            log(string.format("captcha -> %d (%.1fс)", idx, delay))
+        else
+            HUB.wrong = HUB.wrong + 1
+            log("captcha: FireServer failed")
+        end
+    end)
+end
+
+local function captchaOnEvent(a, b)
+    if type(a) == "table" then
+        if a.Id or a.Options then captchaAnswer(a) end
+    elseif a == "Check" and type(b) == "table" then
+        captchaAnswer(b)
+    elseif a == "Wrong" then
+        HUB.wrong = HUB.wrong + 1
+        log("captcha WRONG", tostring(b))
+    elseif a == "Passed" then
+        log("captcha passed")
+    elseif a == "Paused" or a == "Locked" then
+        log("captcha state:", tostring(a))
+    end
+end
+
+task.spawn(function()
+    -- если стоит отдельный AFK-решатель, не отвечаем дважды (двойной ответ = ошибка)
+    if getgenv().__TTD_AFK then
+        log("captcha: найден отдельный AFK-решатель — свой не включаю")
+        return
+    end
+    local ev
+    for _ = 1, 120 do
+        local rem = RS:FindFirstChild("Remotes")
+        if not Events and rem then Events = rem:FindFirstChild("Events") end
+        ev = Events and Events:FindFirstChild("AntiMacro")
+        if ev then break end
+        task.wait(0.5)
+    end
+    if not ev then
+        log("captcha: ремоут не найден")
+        return
+    end
+    Captcha.remote = ev
+    Captcha.conn = ev.OnClientEvent:Connect(captchaOnEvent)
+    log("captcha: подключён")
+end)
+
+---------------------------------------------------------------------
+-- запись
+---------------------------------------------------------------------
+
+local Playback   -- объявляется ниже, нужен в Recorder.start
+local ui = { refs = {} }
+
+local Recorder = {
+    active = false,
+    actions = {},
+    prev = {},
+    handleOf = {},
+    nextHandle = 0,
+    startClock = 0,
+    lastCash = 0,
+    wave = 0,
+    waveClock = 0,
+    startedWave = 0,
+    map = nil,
+    difficulty = nil,
+    name = "macro",
+    matchToken = nil,
+    prices = {},
+    lastPos = nil,          -- последняя записанная точка движения
+    lastMoveClock = 0,
+    onFinish = nil,      -- function(data) — сохранение + обновление UI
+    onAutoStop = nil,    -- function() — выключить тумблер Record
+}
+
+local function addAction(a)
+    table.insert(Recorder.actions, a)
+end
+
+function Recorder.start(name)
+    if Recorder.active then return false end
+    if Playback.running then
+        notify("Запись", "Сначала останови плейбек")
+        return false
+    end
+    if not matchStartedAt() then
+        notify("Запись", "Сначала зайди в матч")
+        return false
+    end
+
+    Recorder.active = true
+    Recorder.actions = {}
+    Recorder.prev = snapshot()
+    Recorder.handleOf = {}
+    Recorder.nextHandle = 0
+    Recorder.startClock = os.clock()
+    Recorder.lastCash = getCash()
+    Recorder.prices = readPrices()
+    Recorder.wave = getWave()
+    Recorder.waveClock = os.clock()
+    Recorder.startedWave = Recorder.wave
+    Recorder.map = tostring(workspace:GetAttribute("Map"))
+    Recorder.difficulty = tostring(workspace:GetAttribute("Difficulty"))
+    Recorder.name = name or Recorder.name or "macro"
+    Recorder.matchToken = matchStartedAt()
+    Recorder.lastPos = nil
+    Recorder.lastMoveClock = 0
+
+    for id in pairs(Recorder.prev) do
+        Recorder.nextHandle = Recorder.nextHandle + 1
+        Recorder.handleOf[id] = "T" .. Recorder.nextHandle
+    end
+
+    log("запись начата, волна", Recorder.wave, "башен:", Recorder.nextHandle)
+    notify("Запись", "Пошла запись действий")
+    return true
+end
+
+function Recorder.stop()
+    if not Recorder.active then return nil end
+    Recorder.active = false
+
+    local data = {
+        Schema = 2,
+        Name = Recorder.name or "macro",
+        Map = Recorder.map,
+        Difficulty = Recorder.difficulty,
+        StartedWave = Recorder.startedWave,
+        Duration = os.clock() - Recorder.startClock,
+        Actions = Recorder.actions,
+    }
+    log("запись остановлена, действий:", #Recorder.actions, "->", data.Name)
+    HUB.lastMacro = data
+    if Recorder.onFinish then
+        pcall(Recorder.onFinish, data)
+    elseif #data.Actions > 0 then
+        saveMacro(data.Name, data)
+    end
+    return data
+end
+
+function Recorder.tick()
+    if not Recorder.active then return end
+
+    local snap = snapshot()
+    local cash = getCash()
+    local spend = math.max(0, (Recorder.lastCash or cash) - cash)
+    Recorder.lastCash = cash
+
+    -- цены апгрейдов, снятые ДО того, как уровень изменился
+    local pricesBefore = Recorder.prices or {}
+    Recorder.prices = readPrices()
+
+    local w = getWave()
+    if w ~= Recorder.wave then
+        Recorder.wave = w
+        Recorder.waveClock = os.clock()
+    end
+
+    -- движение персонажа: пишем точку, если прошли достаточно далеко
+    local moveEvent = nil
+    if cfg.recordMove then
+        local char = lp.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            local pos = hrp.Position
+            local last = Recorder.lastPos
+            local now = os.clock()
+            if not last then
+                Recorder.lastPos = pos
+            else
+                local flat = Vector3.new(pos.X, last.Y, pos.Z)
+                local d = (flat - last).Magnitude
+                if d >= 60 then
+                    -- телепорт / респавн — не тащим это в макрос
+                    Recorder.lastPos = pos
+                elseif d >= (cfg.moveStep or 4) and (now - (Recorder.lastMoveClock or 0)) >= 0.2 then
+                    moveEvent = { kind = "Move", pos = pos }
+                    Recorder.lastPos = pos
+                    Recorder.lastMoveClock = now
+                end
+            end
+        end
+    end
+
+    local events = {}
+
+    for id, t in pairs(snap) do
+        local p = Recorder.prev[id]
+        if not p then
+            table.insert(events, { kind = "Place", id = id, t = t })
+        else
+            if t.level > p.level then
+                table.insert(events, { kind = "Upgrade", id = id, t = t, from = p.level })
+            end
+            if p.targetting ~= t.targetting then
+                table.insert(events, { kind = "Target", id = id, t = t })
+            end
+        end
+    end
+
+    -- если все башни исчезли разом — это сброс матча, а не продажа
+    local snapCount = 0
+    for _ in pairs(snap) do snapCount = snapCount + 1 end
+    local prevCount = 0
+    for _ in pairs(Recorder.prev) do prevCount = prevCount + 1 end
+    local matchReset = (snapCount == 0 and prevCount > 1)
+
+    for id, p in pairs(Recorder.prev) do
+        if not snap[id] and not matchReset then
+            table.insert(events, { kind = "Sell", id = id, t = p })
+        end
+    end
+
+    if moveEvent then table.insert(events, moveEvent) end
+
+    if #events == 0 then
+        Recorder.prev = snap
+        return
+    end
+
+    local paying = 0
+    for _, e in ipairs(events) do
+        if e.kind == "Place" or e.kind == "Upgrade" then paying = paying + 1 end
+    end
+    local costEach = paying > 0 and (spend / paying) or 0
+
+    local T = os.clock() - Recorder.startClock
+    local waveTime = os.clock() - Recorder.waveClock
+
+    for _, e in ipairs(events) do
+        if e.kind == "Place" then
+            Recorder.nextHandle = Recorder.nextHandle + 1
+            local handle = "T" .. Recorder.nextHandle
+            Recorder.handleOf[e.id] = handle
+            local cost = e.t.placePrice or 0
+            if cost <= 0 then cost = math.floor(costEach + 0.5) end
+            addAction({
+                Kind = "Place", Handle = handle, Unit = e.t.name,
+                Pos = { e.t.pos.X, e.t.pos.Y, e.t.pos.Z },
+                Rot = e.t.rot, Cost = cost,
+                T = T, Wave = Recorder.wave, WaveTime = waveTime,
+            })
+        elseif e.kind == "Upgrade" then
+            local cost = pricesBefore[e.id] or 0
+            if cost <= 0 then cost = math.floor(costEach + 0.5) end
+            addAction({
+                Kind = "Upgrade", Handle = Recorder.handleOf[e.id],
+                Level = e.t.level, Cost = cost,
+                T = T, Wave = Recorder.wave, WaveTime = waveTime,
+            })
+        elseif e.kind == "Sell" then
+            addAction({
+                Kind = "Sell", Handle = Recorder.handleOf[e.id],
+                T = T, Wave = Recorder.wave, WaveTime = waveTime,
+            })
+        elseif e.kind == "Target" then
+            addAction({
+                Kind = "Target", Handle = Recorder.handleOf[e.id],
+                Value = e.t.targetting,
+                T = T, Wave = Recorder.wave, WaveTime = waveTime,
+            })
+        elseif e.kind == "Move" then
+            addAction({
+                Kind = "Move",
+                Pos = { e.pos.X, e.pos.Y, e.pos.Z },
+                T = T, Wave = Recorder.wave, WaveTime = waveTime,
+            })
+        end
+    end
+
+    Recorder.prev = snap
+end
+
+task.spawn(function()
+    while HUB.alive do
+        if Recorder.active then
+            local ok, err = pcall(Recorder.tick)
+            if not ok then
+                HUB.stats.errors = HUB.stats.errors + 1
+                log("recorder error:", err)
+            end
+        end
+        task.wait(0.1)
+    end
+end)
+
+---------------------------------------------------------------------
+-- плейбек
+---------------------------------------------------------------------
+
+Playback = {
+    running = false,
+    actions = {},
+    idx = 1,
+    handles = {},
+    known = {},
+    blocked = {},
+    matchToken = nil,
+    startWave = 0,
+}
+
+local function waitCash(cost, timeout)
+    if cost <= 0 then return true end
+    local t0 = os.clock()
+    while Playback.running and os.clock() - t0 < (timeout or 180) do
+        if getCash() >= cost then return true end
+        task.wait(0.1)
+    end
+    return false
+end
+
+local function humanDelay()
+    local d = rnd(cfg.delayMin, cfg.delayMax)
+    if cfg.hesitation and chance(0.04) then
+        d = d + rnd(0.8, 2.5)
+    end
+    task.wait(d)
+end
+
+local function findNewTower(unit, known)
+    local mod = getTowerManager()
+    if not mod then return nil end
+    local ok, list = pcall(function() return mod.ReturnAllTowers() end)
+    if not ok or type(list) ~= "table" then return nil end
+    for id, t in pairs(list) do
+        if t and t.Owner == lp and not known[id] and t.Name == unit then
+            return id
+        end
+    end
+    return nil
+end
+
+local function doPlace(a)
+    if Playback.blocked[a.Unit] then return false end
+
+    for attempt = 1, 3 do
+        local jp = math.clamp(tonumber(cfg.jitterPos) or 0.6, 0, 3)
+        local pos = Vector3.new(
+            a.Pos[1] + rnd(-jp, jp),
+            a.Pos[2],
+            a.Pos[3] + rnd(-jp, jp)
+        )
+        local rot = a.Rot + rnd(-cfg.jitterRot, cfg.jitterRot)
+        local guid = HttpService:GenerateGUID(false)
+
+        local ok, res, err = pcall(function()
+            return Functions.RequestPlacement:InvokeServer(a.Unit, pos, rot, guid, serverNow())
+        end)
+
+        if ok and res ~= false then
+            local newId
+            for _ = 1, 15 do
+                newId = findNewTower(a.Unit, Playback.known)
+                if newId then break end
+                task.wait(0.1)
+            end
+            if newId then
+                Playback.known[newId] = true
+                Playback.handles[a.Handle] = newId
+                HUB.stats.placed = HUB.stats.placed + 1
+                return true
+            end
+        else
+            local msg = tostring((not ok) and res or (res == false and err) or "")
+            -- лимит юнита на карте: ретраи бессмысленны, дальше только спам
+            if msg:lower():find("limit", 1, true) then
+                if not Playback.blocked[a.Unit] then
+                    Playback.blocked[a.Unit] = true
+                    log("place: лимит юнита, дальше пропускаю", a.Unit)
+                end
+                return false
+            end
+            log("place rejected:", msg)
+        end
+
+        if not Playback.running then return false end
+        if attempt < 3 then task.wait(rnd(0.5, 1.0)) end
+    end
+    log("place: не удалось", a.Unit)
+    return false
+end
+
+local function towerLevel(uid)
+    local mod = getTowerManager()
+    local t = mod and mod.FindTowerFromID and mod.FindTowerFromID(uid)
+    return t and t.Level or nil
+end
+
+local function doUpgrade(uid, wantLevel)
+    for attempt = 1, 3 do
+        local before = towerLevel(uid)
+        if wantLevel and before and before >= wantLevel then return true end
+
+        local ok, res, err = pcall(function()
+            return Functions.RequestTowerUpgrade:InvokeServer(uid)
+        end)
+
+        if ok and res ~= false then
+            task.wait(0.25)
+            local after = towerLevel(uid)
+            if after and before and after > before then
+                HUB.stats.upgraded = HUB.stats.upgraded + 1
+                return true
+            end
+        else
+            log("upgrade rejected:", tostring(err or res))
+        end
+
+        if not Playback.running then return false end
+        if attempt < 3 then task.wait(rnd(0.4, 0.9)) end
+    end
+    return false
+end
+
+local function doSell(uid)
+    local ok, err = pcall(function()
+        return Functions.RequestTowerSell:InvokeServer(uid)
+    end)
+    if not ok then log("sell error:", err) return false end
+    HUB.stats.sold = HUB.stats.sold + 1
+    return true
+end
+
+local function doTarget(uid, want)
+    local mod = getTowerManager()
+    for _ = 1, 5 do
+        local ok = pcall(function()
+            return Functions.RequestTargettingChange:InvokeServer(uid)
+        end)
+        if not ok then return false end
+        task.wait(0.12)
+        local t = mod and mod.FindTowerFromID and mod.FindTowerFromID(uid)
+        if t and t.Targetting == want then return true end
+    end
+    return false
+end
+
+local function doMove(a)
+    if not cfg.playMove then return true end
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp then return false end
+    if hum.Health <= 0 then return false end
+
+    local target = Vector3.new(a.Pos[1], a.Pos[2], a.Pos[3])
+    local function dist()
+        local p = hrp.Position
+        return (Vector3.new(p.X, target.Y, p.Z) - target).Magnitude
+    end
+
+    local okd, d0 = pcall(dist)
+    if okd and d0 < 4 then return true end
+
+    local timeout = math.clamp((okd and d0 or 30) / 10, 1.5, 15)
+    local t0 = os.clock()
+    pcall(function() hum:MoveTo(target) end)
+
+    while Playback.running and os.clock() - t0 < timeout do
+        if not hrp.Parent or not hum.Parent then break end
+        local ok, d = pcall(dist)
+        if ok and d < 4 then break end
+        task.wait(0.08)
+    end
+    return true
+end
+
+local function step(a)
+    if a.Kind == "Place" then
+        if not waitCash(a.Cost or 0) then
+            log("place: не хватило денег, пропуск", a.Unit)
+            return
+        end
+        humanDelay()
+        doPlace(a)
+
+    elseif a.Kind == "Upgrade" then
+        local uid = Playback.handles[a.Handle]
+        if not uid then
+            log("upgrade: нет башни", tostring(a.Handle))
+            return
+        end
+        if not waitCash(a.Cost or 0) then
+            log("upgrade: не хватило денег, пропуск", tostring(a.Handle))
+            return
+        end
+        humanDelay()
+        doUpgrade(uid, a.Level)
+
+    elseif a.Kind == "Sell" then
+        local uid = Playback.handles[a.Handle]
+        if not uid then return end
+        humanDelay()
+        doSell(uid)
+        Playback.handles[a.Handle] = nil
+
+    elseif a.Kind == "Target" then
+        local uid = Playback.handles[a.Handle]
+        if not uid then return end
+        humanDelay()
+        doTarget(uid, a.Value)
+
+    elseif a.Kind == "Move" then
+        doMove(a)
+    end
+end
+
+-- каких юнитов из макроса нет в текущем лоадауте (в матче экипировать нельзя — только предупредить)
+local function missingUnitsForActions(actions)
+    local need, order = {}, {}
+    for _, a in ipairs(actions) do
+        if a.Kind == "Place" and a.Unit and not need[a.Unit] then
+            need[a.Unit] = true
+            order[#order + 1] = a.Unit
+        end
+    end
+    if #order == 0 then return {} end
+    local have = {}
+    for _, e in ipairs(currentLoadout()) do have[e.unit] = true end
+    local missing = {}
+    for _, u in ipairs(order) do
+        if not have[u] then missing[#missing + 1] = u end
+    end
+    return missing
+end
+
+function Playback.start(actions)
+    if Playback.running then return false end
+    if not actions or #actions == 0 then
+        notify("Плейбек", "В макросе нет действий")
+        return false
+    end
+
+    local missing = missingUnitsForActions(actions)
+    if #missing > 0 then
+        local text = "в лоадауте нет: " .. table.concat(missing, ", ")
+        log("плейбек: " .. text)
+        notify("Плейбек", text .. " — эти башни не поставятся")
+        if Webhook.event("match") then
+            task.spawn(function()
+                Webhook.send("Не хватает юнитов", text, {
+                    { name = "Лоадаут", value = currentLoadoutText(), inline = false },
+                }, 15105570)
+            end)
+        end
+    end
+
+    Playback.running = true
+    Playback.actions = actions
+    Playback.idx = 1
+    Playback.handles = {}
+    Playback.known = {}
+    Playback.blocked = {}
+    Playback.matchToken = matchStartedAt()
+    Playback.startWave = getWave()
+    for id in pairs(snapshot()) do Playback.known[id] = true end
+
+    log("плейбек начат, действий:", #actions)
+
+    task.spawn(function()
+        while Playback.running and Playback.idx <= #Playback.actions do
+            local a = Playback.actions[Playback.idx]
+            local ok, err = pcall(step, a)
+            if not ok then
+                HUB.stats.errors = HUB.stats.errors + 1
+                log("playback error:", err)
+            end
+            Playback.idx = Playback.idx + 1
+        end
+        if Playback.running then
+            Playback.running = false
+            log("плейбек завершён")
+            notify("Плейбек", "Макрос доигран")
+        end
+    end)
+
+    return true
+end
+
+function Playback.stop()
+    Playback.running = false
+    log("плейбек остановлен")
+end
+
+---------------------------------------------------------------------
+-- конец матча: награды, авто-стоп, Lobby / Rejoin
+---------------------------------------------------------------------
+
+local MatchEnd = {
+    at = nil,          -- os.clock() момента "Results"
+    token = nil,
+    attempts = 0,
+    phase = "idle",    -- idle | waiting | finished
+    result = nil,
+    nextAt = nil,
+    shown = false,
+    shownAt = nil,     -- когда можно отправлять "Shown" (даём наградам появиться)
+    rewardSeenAt = nil,-- когда впервые увидели экран наград
+}
+
+local function endScreen()
+    local w = lp.PlayerGui:FindFirstChild("Win")
+    if w and w:IsA("ScreenGui") and w.Enabled then return w end
+    local d = lp.PlayerGui:FindFirstChild("Defeat")
+    if d and d:IsA("ScreenGui") and d.Enabled then return d end
+    return nil
+end
+
+local function matchOver(token, baseWave)
+    if not token then return true end
+    if matchStartedAt() ~= token then return true end
+    if getWave() == 0 and (baseWave or 0) > 0 then return true end
+    if endScreen() then return true end
+    return false
+end
+
+local function stopAll(reason)
+    if Recorder.active then
+        local data = Recorder.stop()
+        if data then
+            log("матч закончился (" .. tostring(reason) .. ") — запись остановлена")
+            notify("Запись", string.format("Матч закончился. Сохранено %d действий в «%s»", #data.Actions, data.Name))
+        end
+        if Recorder.onAutoStop then pcall(Recorder.onAutoStop) end
+    end
+    if Playback.running then
+        Playback.stop()
+        notify("Плейбек", "Матч закончился — плейбек остановлен")
+    end
+end
+
+local function onMatchResults(kind, data)
+    if kind ~= "Results" then return end
+    MatchEnd.at = os.clock()
+    MatchEnd.token = matchStartedAt()
+    MatchEnd.attempts = 0
+    MatchEnd.phase = "waiting"
+    MatchEnd.result = (type(data) == "table") and data.Result or nil
+    -- не отправляем "Shown" сразу: даём экрану наград реально появиться,
+    -- иначе он закрывается раньше, чем игра успевает его показать
+    MatchEnd.shownAt = os.clock() + rnd(3.2, 4.8)
+    MatchEnd.rewardSeenAt = nil
+    MatchEnd.nextAt = nil
+    MatchEnd.shown = false
+    log("получены награды:", tostring(MatchEnd.result))
+    if Webhook.event("match") then
+        task.spawn(function()
+            Webhook.send("Матч завершён", "Результат: " .. tostring(MatchEnd.result or "?"), {
+                { name = "Карта", value = tostring(workspace:GetAttribute("Map") or "?"), inline = true },
+                { name = "Волна", value = tostring(getWave()), inline = true },
+                { name = "Cash", value = tostring(getCash()), inline = true },
+                { name = "После матча", value = tostring(cfg.afterMatch), inline = true },
+            }, 15158332)
+        end)
+    end
+    -- самое раннее место, где можно остановить запись/плейбек
+    stopAll("rewards")
+end
+
+task.spawn(function()
+    local mr
+    for _ = 1, 60 do
+        if not HUB.alive then return end
+        local ev = Events or (Remotes and Remotes:FindFirstChild("Events"))
+        if ev then
+            Events = ev
+            mr = ev:FindFirstChild("MatchResults")
+            if mr then break end
+        end
+        task.wait(0.5)
+    end
+    if not mr then
+        log("MatchResults не найден — работаю по экрану победы")
+        return
+    end
+    mr.OnClientEvent:Connect(function(kind, data)
+        local ok, err = pcall(onMatchResults, kind, data)
+        if not ok then log("matchresults error:", err) end
+    end)
+    log("MatchResults подключён")
+end)
+
+task.spawn(function()
+    while HUB.alive do
+        if Recorder.active and matchOver(Recorder.matchToken, Recorder.wave) then
+            stopAll("gui")
+        end
+        if Playback.running and matchOver(Playback.matchToken, Playback.startWave) then
+            Playback.stop()
+        end
+        task.wait(0.3)
+    end
+end)
+
+---------------------------------------------------------------------
+-- скип волн
+---------------------------------------------------------------------
+
+local Skip = { current = nil, lastFire = 0 }
+
+local function autoSkipRow()
+    local ok, gui = pcall(function() return lp.PlayerGui.SettingsUI end)
+    if not ok or not gui then return nil end
+    local list = gui:FindFirstChild("Content")
+    list = list and list:FindFirstChild("Panel")
+    list = list and list:FindFirstChild("ListView")
+    list = list and list:FindFirstChild("List")
+    return list and list:FindFirstChild("AutoSkip")
+end
+
+local function setAutoSkip(on)
+    if not Events then return end
+    if Skip.current == on then return end
+    if os.clock() - Skip.lastFire < 1.0 then return end
+    Skip.lastFire = os.clock()
+    Skip.current = on
+    pcall(function() Events.UpdateSetting:FireServer("AutoSkip", on) end)
+    HUB.stats.skipped = HUB.stats.skipped + 1
+    log("AutoSkip =", on)
+end
+
+local function parseWaveList(text)
+    local set = {}
+    for num in tostring(text):gmatch("%d+") do
+        set[tonumber(num)] = true
+    end
+    return set
+end
+
+function Skip.tick()
+    local row = autoSkipRow()
+    if row then
+        local v = row:GetAttribute("Value")
+        if v ~= nil then Skip.current = (v == true or v == "true") end
+    end
+
+    if cfg.skipMode == "macro" then return end
+
+    local wave = getWave()
+    local want
+    if cfg.skipMode == "auto" then
+        want = not cfg.skipExcept[wave]
+    else
+        want = false
+    end
+    setAutoSkip(want)
+end
+
+task.spawn(function()
+    while HUB.alive do
+        local ok, err = pcall(Skip.tick)
+        if not ok then log("skip error:", err) end
+        task.wait(0.5)
+    end
+end)
+
+---------------------------------------------------------------------
+-- голос / ready / лобби
+---------------------------------------------------------------------
+
+local Auto = { voted = false, votePending = false, readied = false, readyPending = false, lastMatch = nil, lastLobby = 0 }
+
+local function fireVote()
+    if not Events or Auto.voted or Auto.votePending then return end
+    Auto.votePending = true
+    task.delay(rnd(0.6, 1.4), function()
+        Auto.votePending = false
+        if not Events then return end
+        pcall(function() Events.CastDifficultyVote:FireServer(cfg.difficulty) end)
+        Auto.voted = true
+        log("голос за", cfg.difficulty)
+    end)
+end
+
+local function fireReady()
+    if not Events or Auto.readied or Auto.readyPending then return end
+    Auto.readyPending = true
+    task.delay(rnd(0.4, 1.2), function()
+        Auto.readyPending = false
+        if not Events then return end
+        pcall(function() Events.ReadyUp:FireServer() end)
+        Auto.readied = true
+        log("ready")
+    end)
+end
+
+local function clickObject(obj)
+    if not obj then return false end
+    local active = true
+    if isrbxactive then
+        local ok, v = pcall(isrbxactive)
+        active = ok and v or false
+    end
+    if not active then return false end
+
+    local p, s = obj.AbsolutePosition, obj.AbsoluteSize
+    local inset = GuiService:GetGuiInset()
+    local x = p.X + s.X * rnd(0.3, 0.7)
+    local y = p.Y + s.Y * rnd(0.3, 0.7) + inset.Y
+
+    pcall(function() mousemoveabs(x, y) end)
+    task.wait(rnd(0.05, 0.15))
+    pcall(function() mouse1click() end)
+    return true
+end
+
+local function lobbyTick()
+    if not cfg.autoLobby then return end
+    if os.clock() - Auto.lastLobby < 3 then return end
+    if matchStartedAt() then return end
+
+    local core = lp.PlayerGui:FindFirstChild("CoreGui")
+    local frame = core and core:FindFirstChild("MatchmakingFrame")
+    if not frame then return end
+
+    if not frame.Visible then
+        local side = lp.PlayerGui:FindFirstChild("SideMatchmaking")
+        local btn = side and side:FindFirstChild("SelectButton")
+        if btn then
+            Auto.lastLobby = os.clock()
+            clickObject(btn)
+            log("лобби: открываю выбор карты")
+        end
+        return
+    end
+
+    local holder = frame:FindFirstChild("Main") and frame.Main:FindFirstChild("MapHolder")
+    local mapBtn = holder and holder:FindFirstChild(cfg.map)
+    if mapBtn then
+        Auto.lastLobby = os.clock()
+        clickObject(mapBtn)
+        task.wait(rnd(0.2, 0.5))
+        local buttons = frame:FindFirstChild("ButtonsFrame")
+        local select = buttons and buttons:FindFirstChild("SelectButton")
+        if select then clickObject(select) end
+        log("лобби: выбрал", cfg.map)
+    end
+end
+
+---------------------------------------------------------------------
+-- после матча: Lobby / Rejoin (через ремоут, не кликом)
+---------------------------------------------------------------------
+
+local After = { token = nil }
+local queueAutoInject   -- назначается ниже, нужен при отправке Rejoin/Lobby
+
+local function resultsRemote()
+    local ev = Events or (Remotes and Remotes:FindFirstChild("Events"))
+    if ev then Events = ev end
+    return ev and ev:FindFirstChild("ResultsAction")
+end
+
+local function sendResults(kind)
+    local ev = resultsRemote()
+    if not ev then return false end
+    local ok = pcall(function() ev:FireServer(kind) end)
+    return ok
+end
+
+local function rewardVisible()
+    local core = lp.PlayerGui:FindFirstChild("CoreGui")
+    local rs = core and core:FindFirstChild("RewardScreen")
+    return rs ~= nil and rs.Visible == true
+end
+
+-- награды: кликаем по экрану, чтобы прокликать попапы (косметика, реджойн от этого не зависит)
+local Dismiss = { busy = false, nextAt = 0 }
+
+local function dismissRewards()
+    if Dismiss.busy or os.clock() < Dismiss.nextAt then return false end
+
+    local core = lp.PlayerGui:FindFirstChild("CoreGui")
+    local rs = core and core:FindFirstChild("RewardScreen")
+    if not rs or not rs.Visible then return false end
+
+    local active = true
+    if isrbxactive then
+        local ok, v = pcall(isrbxactive)
+        active = ok and v or false
+    end
+    if not active then return false end
+
+    local cam = workspace.CurrentCamera
+    local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
+    local x, y = vp.X * 0.06, vp.Y * 0.92
+
+    Dismiss.busy = true
+    Dismiss.nextAt = os.clock() + 0.7
+    task.spawn(function()
+        pcall(function() mousemoveabs(x, y) end)
+        task.wait(0.03)
+        if mouse1down and mouse1up then
+            pcall(function() mouse1down() end)
+            task.wait(0.4)
+            pcall(function() mouse1up() end)
+        else
+            pcall(function() mouse1click() end)
+        end
+        Dismiss.busy = false
+    end)
+    return true
+end
+
+local function afterTick()
+    local started = matchStartedAt()
+
+    -- новый матч — сбрасываем
+    if started and started ~= After.token then
+        After.token = started
+        MatchEnd.phase = "idle"
+        MatchEnd.attempts = 0
+        MatchEnd.nextAt = nil
+        MatchEnd.shown = false
+    end
+
+    if cfg.afterMatch == "None" then return end
+
+    -- запасной путь: экран победы/поражения без события MatchResults
+    if MatchEnd.phase == "idle" then
+        if endScreen() then
+            MatchEnd.at = os.clock()
+            MatchEnd.token = started
+            MatchEnd.attempts = 0
+            MatchEnd.phase = "waiting"
+            MatchEnd.shownAt = os.clock() + rnd(2.0, 3.0)
+            MatchEnd.rewardSeenAt = nil
+            MatchEnd.nextAt = nil
+            MatchEnd.shown = false
+            log("после матча: экран победы без события")
+        end
+        return
+    end
+
+    if MatchEnd.phase == "finished" then return end
+
+    -- уже новый матч — ничего не делаем
+    local cur = matchStartedAt()
+    if cur and cur ~= MatchEnd.token then
+        MatchEnd.phase = "finished"
+        return
+    end
+
+    local now = os.clock()
+
+    -- сервер принимает Lobby/Rejoin только после "Shown".
+    -- Ждём появления наград, чтобы не оборвать их показ.
+    if not MatchEnd.shown then
+        if rewardVisible() then
+            MatchEnd.rewardSeenAt = MatchEnd.rewardSeenAt or now
+        end
+
+        local ready = now >= (MatchEnd.shownAt or 0)
+        if MatchEnd.rewardSeenAt and (now - MatchEnd.rewardSeenAt) >= 1.6 then
+            ready = true
+        end
+
+        if not ready then
+            -- если окно в фокусе — заодно прокликиваем попапы
+            dismissRewards()
+            return
+        end
+
+        MatchEnd.shown = true
+        if sendResults("Shown") then
+            log("после матча: отправил Shown (награды показаны)")
+        end
+        MatchEnd.nextAt = now + rnd(2.5, 3.5)
+        return
+    end
+
+    -- прокликиваем попапы наград, если окно в фокусе
+    dismissRewards()
+
+    if not MatchEnd.nextAt then MatchEnd.nextAt = now + 2.0 end
+    if now < MatchEnd.nextAt then return end
+
+    if not resultsRemote() then
+        MatchEnd.phase = "finished"
+        log("после матча: ResultsAction не найден")
+        return
+    end
+
+    MatchEnd.attempts = MatchEnd.attempts + 1
+    -- перед телепортом заново ставим хаб в очередь на автозапуск
+    if queueAutoInject then pcall(queueAutoInject, true) end
+    local ok = sendResults(cfg.afterMatch)
+    log("после матча ->", cfg.afterMatch, "попытка", MatchEnd.attempts, ok and "" or "fail")
+    if MatchEnd.attempts == 1 then
+        notify("После матча", (cfg.afterMatch == "Lobby") and "Выход в лобби" or "Рестарт (Rejoin)")
+    end
+
+    if MatchEnd.attempts >= 4 then
+        MatchEnd.phase = "finished"
+        log("после матча: попытки закончились")
+    else
+        -- телепорт может занимать несколько секунд; частые повторы
+        -- провоцируют "Teleport failed / Http error"
+        MatchEnd.nextAt = now + 4.0
+    end
+end
+
+---------------------------------------------------------------------
+-- авто-запуск макроса на новом матче
+---------------------------------------------------------------------
+
+local AutoPlay = { seen = nil, armed = false, token = nil, pendingAt = nil }
+
+local function autoPlayTick()
+    local started = matchStartedAt()
+    if started ~= AutoPlay.seen then
+        AutoPlay.seen = started
+        AutoPlay.pendingAt = nil
+        AutoPlay.armed = (started ~= nil)
+    end
+
+    if not cfg.autoPlay or not AutoPlay.armed or not started then return end
+    if AutoPlay.token == started then return end
+    if Recorder.active or Playback.running then return end
+
+    local name = ui.refs.macroName
+    if not name or name == "—" then return end
+
+    if not AutoPlay.pendingAt then
+        AutoPlay.pendingAt = os.clock() + rnd(2.0, 4.0)
+        return
+    end
+    if os.clock() < AutoPlay.pendingAt then return end
+
+    AutoPlay.token = started
+    AutoPlay.pendingAt = nil
+
+    local data = loadMacro(name)
+    if not data or type(data.Actions) ~= "table" or #data.Actions == 0 then
+        notify("Авто-плей", "Макрос «" .. tostring(name) .. "» пуст или не найден")
+        return
+    end
+
+    if Playback.start(data.Actions) then
+        notify("Авто-плей", "Запущен «" .. name .. "» (" .. #data.Actions .. " действий)")
+    end
+end
+
+---------------------------------------------------------------------
+-- скорость игры
+---------------------------------------------------------------------
+
+local Speed = { applied = nil }
+
+local function speedNumber()
+    local s = tostring(cfg.speed)
+    if s == "1x" then return 1 end
+    if s == "1.5x" then return 1.5 end
+    if s == "2x" then return 2 end
+    return nil
+end
+
+local function speedTick()
+    local want = speedNumber()
+    if not want then Speed.applied = nil; return end
+    if not matchStartedAt() then Speed.applied = nil; return end
+    if Speed.applied == want then return end
+
+    local ev = Events or (Remotes and Remotes:FindFirstChild("Events"))
+    if ev then Events = ev end
+    local rem = ev and ev:FindFirstChild("SpeedToggle")
+    if not rem then return end
+
+    local readyAt = workspace:GetAttribute("SpeedReadyAt")
+    if typeof(readyAt) == "number" and (readyAt - workspace:GetServerTimeNow()) > 0.05 then
+        return
+    end
+
+    pcall(function() rem:FireServer(want) end)
+    Speed.applied = want
+    log("скорость ->", want)
+end
+
+---------------------------------------------------------------------
+-- Auto-Use абилок у своих башен
+---------------------------------------------------------------------
+
+local Abilities = { done = {}, nextAt = 0 }
+
+local function abilitiesTick()
+    if not cfg.autoAbilities then return end
+    if os.clock() < Abilities.nextAt then return end
+    Abilities.nextAt = os.clock() + 2.0
+    if not matchStartedAt() then
+        if next(Abilities.done) then Abilities.done = {} end
+        return
+    end
+
+    local ev = Events or (Remotes and Remotes:FindFirstChild("Events"))
+    if ev then Events = ev end
+    local rem = ev and ev:FindFirstChild("UpdateAbilityAutoUse")
+    if not rem then return end
+
+    local mod = getTowerManager()
+    if not mod then return end
+    local ok, list = pcall(function() return mod.ReturnAllTowers() end)
+    if not ok or type(list) ~= "table" then return end
+
+    for id, t in pairs(list) do
+        if t and t.Owner == lp then
+            -- абилки появляются только на определённом уровне (у Screen Woman — на последнем),
+            -- поэтому шлём заново при каждом изменении уровня башни
+            local lvl = tonumber(t.Level) or 0
+            if Abilities.done[id] ~= lvl then
+                Abilities.done[id] = lvl
+                pcall(function() rem:FireServer(id, true) end)
+                log("auto-use запрос:", tostring(t.Name), "ур.", lvl)
+            end
+        end
+    end
+end
+
+local function autoTick()
+    local started = matchStartedAt()
+    if started ~= Auto.lastMatch then
+        Auto.lastMatch = started
+        Auto.voted = false
+        Auto.votePending = false
+        Auto.readied = false
+        Auto.readyPending = false
+    end
+
+    local voting = workspace:GetAttribute("DifficultyVoting")
+    if cfg.autoVote and voting == true and not Auto.voted and not Auto.votePending then
+        fireVote()
+    end
+
+    local core = lp.PlayerGui:FindFirstChild("CoreGui")
+    local ready = core and core:FindFirstChild("ReadyFrame")
+    if cfg.autoReady and ready and ready.Visible and not Auto.readied and not Auto.readyPending then
+        fireReady()
+    end
+
+    lobbyTick()
+    afterTick()
+    autoPlayTick()
+    speedTick()
+    abilitiesTick()
+end
+
+task.spawn(function()
+    while HUB.alive do
+        local ok, err = pcall(autoTick)
+        if not ok then log("auto error:", err) end
+        task.wait(0.5)
+    end
+end)
+
+---------------------------------------------------------------------
+-- лут: берём любой дроп на карте и возвращаемся на место
+---------------------------------------------------------------------
+
+local Loot = { busy = false, home = nil }
+
+local function findDrop()
+    local drops = workspace:FindFirstChild("ItemDrops")
+    if not drops then return nil end
+    local char = lp.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+
+    local best, bestD = nil, math.huge
+    for _, d in ipairs(drops:GetChildren()) do
+        local pos
+        if d:IsA("BasePart") then
+            pos = d.Position
+        elseif d:IsA("Model") then
+            local ok, piv = pcall(function() return d:GetPivot().Position end)
+            if ok then pos = piv end
+        end
+        if pos then
+            local dist = (Vector3.new(pos.X, hrp.Position.Y, pos.Z) - hrp.Position).Magnitude
+            if dist < bestD then bestD = dist; best = pos end
+        end
+    end
+    return best, bestD
+end
+
+local function lootTick()
+    if not cfg.loot then
+        if Loot.busy then
+            Loot.busy = false
+            Loot.home = nil
+        end
+        return
+    end
+    if Recorder.active then return end
+
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp then return end
+    if hum.Health <= 0 then return end
+
+    -- не мешаем записанному движению
+    local cur = Playback.actions[Playback.idx]
+    if Playback.running and cur and cur.Kind == "Move" then return end
+
+    local pos = findDrop()
+    if pos then
+        if not Loot.home then Loot.home = hrp.Position end
+        Loot.busy = true
+        hum:MoveTo(pos)
+        return
+    end
+
+    if Loot.busy then
+        local home = Loot.home
+        if home then
+            hum:MoveTo(home)
+            local flat = Vector3.new(hrp.Position.X, home.Y, hrp.Position.Z)
+            if (flat - home).Magnitude < 4 then
+                Loot.busy = false
+                Loot.home = nil
+                hum:MoveTo(hrp.Position)
+            end
+        else
+            Loot.busy = false
+        end
+    end
+end
+
+task.spawn(function()
+    while HUB.alive do
+        local ok, err = pcall(lootTick)
+        if not ok then log("loot error:", err) end
+        task.wait(0.5)
+    end
+end)
+
+---------------------------------------------------------------------
+-- оверлей статуса
+---------------------------------------------------------------------
+
+local overlayGui, overlayLabel
+
+local function buildOverlay()
+    local parent = (gethui and gethui()) or game:GetService("CoreGui")
+    overlayGui = Instance.new("ScreenGui")
+    overlayGui.Name = "TTDHubStatus"
+    overlayGui.ResetOnSpawn = false
+    overlayGui.IgnoreGuiInset = true
+    overlayGui.DisplayOrder = 999998
+    pcall(function() overlayGui.Parent = parent end)
+    if not overlayGui.Parent then overlayGui.Parent = lp:WaitForChild("PlayerGui") end
+
+    overlayLabel = Instance.new("TextLabel")
+    overlayLabel.BackgroundTransparency = 1
+    overlayLabel.Position = UDim2.fromOffset(12, 46)
+    overlayLabel.Size = UDim2.fromOffset(420, 46)
+    overlayLabel.Font = Enum.Font.GothamBold
+    overlayLabel.TextSize = 13
+    overlayLabel.TextColor3 = Color3.fromRGB(140, 230, 170)
+    overlayLabel.TextXAlignment = Enum.TextXAlignment.Left
+    overlayLabel.TextYAlignment = Enum.TextYAlignment.Top
+    overlayLabel.Text = "TTD Hub"
+    overlayLabel.Parent = overlayGui
+end
+
+buildOverlay()
+
+task.spawn(function()
+    while HUB.alive do
+        local ok, err = pcall(function()
+            local mode = "idle"
+            if Recorder.active then mode = "REC" elseif Playback.running then mode = "PLAY" end
+            local line1 = string.format("TTD Hub [%s]  волна %d  $%d", mode, getWave(), getCash())
+            local line2
+            if Playback.running then
+                line2 = string.format("действие %d/%d  башни %d", Playback.idx, #Playback.actions, HUB.stats.placed)
+            elseif Recorder.active then
+                line2 = string.format("записано %d  скип %s", #Recorder.actions, cfg.skipMode)
+            else
+                line2 = string.format("скип %s  капча %d/%d", cfg.skipMode, HUB.solved, HUB.wrong)
+            end
+            overlayLabel.Text = line1 .. "\n" .. line2
+        end)
+        if not ok then log("overlay error:", err) end
+        task.wait(0.4)
+    end
+end)
+
+---------------------------------------------------------------------
+-- UI
+---------------------------------------------------------------------
+
+local ICONS_CACHE = "TTD_Icons_Lucide.lua"
+
+-- WindUI тянет набор иконок с GitHub при загрузке. Если сеть недоступна,
+-- подставляем локальный набор (или пустые иконки), чтобы меню всё равно открылось.
+local function makeIconModule()
+    local pack
+    local ok, data = pcall(function() return readfile(ICONS_CACHE) end)
+    if ok and type(data) == "string" and #data > 100 then
+        local f = loadstring(data)
+        if f then
+            local ok2, t = pcall(f)
+            if ok2 and type(t) == "table" then pack = t end
+        end
+    end
+
+    local V0 = Vector2.new(0, 0)
+    local function blank()
+        return { "", { ImageRectSize = V0, ImageRectPosition = V0 } }
+    end
+
+    local M = { IconsType = "lucide", Icons = { lucide = pack or {} }, IconThemeTag = nil }
+
+    local function parse(s)
+        if type(s) == "string" then
+            local i = s:find(":", 1, true)
+            if i then return s:sub(1, i - 1), s:sub(i + 1) end
+        end
+        return nil, s
+    end
+
+    function M.SetIconsType(t) M.IconsType = t or M.IconsType end
+    function M.Init(New, tag) M.New = New; M.IconThemeTag = tag; return M end
+    function M.AddIcons() end
+
+    function M.Icon(icon, typ, fmt)
+        local tType, tName = parse(icon)
+        tType = tType or typ or M.IconsType
+        local set = M.Icons[tType]
+        local v = set and set[tName]
+        if type(v) == "string" and v:find("rbxassetid://", 1, true) then
+            if fmt == false then return v end
+            return { v, { ImageRectSize = V0, ImageRectPosition = V0 } }
+        end
+        if fmt == false then return nil end
+        return blank()
+    end
+
+    function M.Icon2(icon, typ) return M.Icon(icon, typ, true) end
+    function M.GetIcon(icon, typ) return M.Icon(icon, typ, false) end
+
+    function M.Image(cfg)
+        cfg = cfg or {}
+        local lbl = Instance.new("ImageLabel")
+        local icon = M.Icon2(cfg.Icon, cfg.Type)
+        if type(icon) == "table" then
+            lbl.Image = icon[1]
+            lbl.ImageRectSize = icon[2].ImageRectSize
+            lbl.ImageRectOffset = icon[2].ImageRectPosition
+        end
+        lbl.Size = cfg.Size or UDim2.fromOffset(24, 24)
+        lbl.BackgroundTransparency = 1
+        return { IconFrame = lbl }
+    end
+
+    return M
+end
+
+local function loadWindUI()
+    local src
+    local ok = pcall(function() src = readfile(WINDUI_CACHE) end)
+    if not ok or type(src) ~= "string" or #src < 1000 then
+        local fetched, body = pcall(function() return game:HttpGet(WINDUI_URL) end)
+        if not fetched or type(body) ~= "string" then
+            error("WindUI: нет кэша и нет интернета")
+        end
+        src = body
+        pcall(function() writefile(WINDUI_CACHE, src) end)
+    end
+
+    -- заменяем сетевую загрузку иконок на локальную
+    local needle = 'm=loadstring(\ngame.HttpGet and game:HttpGet(l)or h:GetAsync(l)\n)()'
+    local a, b = src:find(needle, 1, true)
+    if not a then
+        local needle2 = needle:gsub("\n", "\r\n")
+        a, b = src:find(needle2, 1, true)
+    end
+    if a then
+        getgenv().__TTD_ICONS = makeIconModule
+        src = src:sub(1, a - 1) .. "m=getgenv().__TTD_ICONS()" .. src:sub(b + 1)
+    end
+
+    local fn = loadstring(src)
+    if not fn then error("WindUI: loadstring failed") end
+    return fn()
+end
+
+local buildUI
+local rebuildUI
+local installAutoExec
+
+buildUI = function()
+    local WindUI = loadWindUI()
+
+    notify = function(title, content)
+        pcall(function()
+            WindUI:Notify({ Title = tostring(title), Content = tostring(content), Duration = 5 })
+        end)
+        log(title .. ": " .. tostring(content))
+    end
+
+    local Window = WindUI:CreateWindow({
+        Title = "TTD Macro Hub",
+        Folder = "TTDHub",
+        Size = UDim2.fromOffset(620, 470),
+        Theme = "Dark",
+        Transparent = true,
+        ToggleKey = Enum.KeyCode.N,
+    })
+
+    ---------------------------------------------------------------
+    -- Main
+    ---------------------------------------------------------------
+    local mainTab = Window:Tab({ Title = "Main", Icon = "home" })
+
+    local macroDropdown
+
+    -- WindUI: Select -> Refresh -> Callback. В некоторых сборках WindUI/экзекутора
+    -- Callback вызывается синхронно, и setEquipped -> Select -> Callback -> setEquipped
+    -- уходит в бесконечную рекурсию (C stack overflow) или livelock (VM wedged).
+    -- Флаг повторного входа + идемпотентный Callback дропдауна закрывают оба случая.
+    local inSetEquipped = false
+
+    local function setEquipped(name)
+        if inSetEquipped then return end
+        if not name or name == "" or name == "—" then return end
+        inSetEquipped = true
+        ui.refs.macroName = name
+        cfg.equipped = name
+        if macroDropdown then pcall(function() macroDropdown:Select(name) end) end
+        inSetEquipped = false
+        markDirty()
+        -- пишем сразу: после записи клиент часто умирает на реджойне,
+        -- и отложенное сохранение (0.8 с) не успевает сработать
+        pcall(saveConfig, cfg.configName)
+        -- авто-экипировка юнитов макроса (если в этой сессии есть ремоут экипировки)
+        if cfg.autoEquipUnits then
+            local rem = findEquipRemote()
+            if rem then
+                local eok, info = equipUnitsForMacro(name)
+                if eok then notify("Авто-экипировка", info) end
+            end
+        end
+    end
+
+    ui.refs.setEquipped = setEquipped
+
+    local mainSec = mainTab:Section({ Title = "Управление" })
+
+    mainSec:Button({
+        Title = "Play макрос",
+        Callback = function()
+            local name = cfg.equipped or ui.refs.macroName
+            if not name then notify("Плейбек", "Макрос не выбран") return end
+            local data = loadMacro(name)
+            if not data then notify("Плейбек", "Не удалось загрузить " .. name) return end
+            Playback.start(data.Actions)
+        end,
+    })
+
+    mainSec:Button({
+        Title = "Stop",
+        Callback = function()
+            Playback.stop()
+            if Recorder.active then
+                local data = Recorder.stop()
+                notify("Запись", "Остановлена, действий: " .. #(data and data.Actions or {}))
+            end
+        end,
+    })
+
+    mainSec:Divider()
+
+    mainSec:Toggle({
+        Title = "Авто-плей макроса",
+        Desc = "Запускать экипированный макрос на новом матче",
+        Value = cfg.autoPlay,
+        Callback = function(v) cfg.autoPlay = v; markDirty() end,
+    })
+
+    mainSec:Dropdown({
+        Title = "После матча",
+        Desc = "Действие на экране наград (без клика по кнопке)",
+        Values = { "None", "Lobby", "Rejoin" },
+        Value = cfg.afterMatch,
+        Callback = function(v) cfg.afterMatch = v; markDirty() end,
+    })
+
+    mainSec:Divider()
+
+    mainSec:Dropdown({
+        Title = "Скорость",
+        Values = { "не менять", "1x", "1.5x", "2x" },
+        Value = cfg.speed,
+        Callback = function(v) cfg.speed = v; markDirty() end,
+    })
+
+    mainSec:Dropdown({
+        Title = "Сложность",
+        Values = { "Easy", "Medium", "Hard", "Nightmare" },
+        Value = cfg.difficulty,
+        Callback = function(v) cfg.difficulty = v; markDirty() end,
+    })
+
+    mainSec:Toggle({
+        Title = "Голосовать за сложность",
+        Value = cfg.autoVote,
+        Callback = function(v) cfg.autoVote = v; markDirty() end,
+    })
+
+    mainSec:Toggle({
+        Title = "Авто-ready",
+        Value = cfg.autoReady,
+        Callback = function(v) cfg.autoReady = v; markDirty() end,
+    })
+
+    mainSec:Toggle({
+        Title = "Авто-выбор карты в лобби",
+        Value = cfg.autoLobby,
+        Callback = function(v) cfg.autoLobby = v; markDirty() end,
+    })
+
+    mainSec:Toggle({
+        Title = "Auto-Use абилок",
+        Desc = "Включать авто-использование у своих башен с абилками",
+        Value = cfg.autoAbilities,
+        Callback = function(v) cfg.autoAbilities = v; markDirty() end,
+    })
+
+    mainSec:Dropdown({
+        Title = "Карта",
+        Values = { "Invaded City", "Outskirts", "Wasteland" },
+        Value = cfg.map,
+        Callback = function(v) cfg.map = v; markDirty() end,
+    })
+
+    ---------------------------------------------------------------
+    -- Конфиги
+    ---------------------------------------------------------------
+    local cfgTabSec = mainTab:Section({ Title = "Конфиг" })
+
+    local cfgList = listConfigs()
+    if #cfgList == 0 then cfgList = { cfg.configName or "default" } end
+
+    local cfgDropdown
+    cfgDropdown = cfgTabSec:Dropdown({
+        Title = "Профиль",
+        Values = cfgList,
+        Value = cfg.configName or "default",
+        Callback = function(v) cfg.configName = v end,
+    })
+
+    local cfgInput
+    cfgInput = cfgTabSec:Input({
+        Title = "Имя профиля",
+        Value = cfg.configName or "default",
+        Callback = function(v) cfg.configName = v end,
+    })
+
+    local function refreshConfigs()
+        local list = listConfigs()
+        if #list == 0 then list = { cfg.configName or "default" } end
+        pcall(function() cfgDropdown:Refresh(list) end)
+        pcall(function() cfgDropdown:Select(cfg.configName) end)
+    end
+
+    cfgTabSec:Button({
+        Title = "Сохранить конфиг",
+        Callback = function()
+            local name = (cfgInput and cfgInput.Value) or cfg.configName
+            if not name or name == "" then name = "default" end
+            cfg.configName = name
+            if saveConfig(name) then
+                refreshConfigs()
+                notify("Конфиг", "Сохранён «" .. name .. "»")
+            else
+                notify("Конфиг", "Не смог сохранить")
+            end
+        end,
+    })
+
+    cfgTabSec:Button({
+        Title = "Загрузить конфиг",
+        Callback = function()
+            local name = (cfgInput and cfgInput.Value) or cfg.configName
+            if loadConfig(name) then
+                notify("Конфиг", "Загружен «" .. name .. "»")
+                task.defer(rebuildUI)
+            else
+                notify("Конфиг", "Не найден «" .. tostring(name) .. "»")
+            end
+        end,
+    })
+
+    cfgTabSec:Button({
+        Title = "Удалить конфиг",
+        Callback = function()
+            local name = (cfgInput and cfgInput.Value) or cfg.configName
+            deleteConfig(name)
+            refreshConfigs()
+            notify("Конфиг", "Удалён «" .. tostring(name) .. "»")
+        end,
+    })
+
+    cfgTabSec:Toggle({
+        Title = "Авто-сохранение",
+        Value = cfg.autoSave,
+        Callback = function(v) cfg.autoSave = v; markDirty() end,
+    })
+
+    cfgTabSec:Toggle({
+        Title = "Авто-загрузка при старте",
+        Value = cfg.autoLoad,
+        Callback = function(v) cfg.autoLoad = v; markDirty() end,
+    })
+
+    cfgTabSec:Paragraph({
+        Title = "Как это работает",
+        Content = "Изменения автосохраняются в профиль. При старте хаба профиль подтягивается сам. Загрузка другого профиля пересобирает меню.",
+    })
+
+    ---------------------------------------------------------------
+    -- Macro
+    ---------------------------------------------------------------
+    local macroTab = Window:Tab({ Title = "Macro", Icon = "list" })
+    local macroSec = macroTab:Section({ Title = "Запись" })
+
+    local names = listMacros()
+    local initial = cfg.equipped
+    if not initial or not loadMacro(initial) then initial = names[1] end
+    ui.refs.macroName = initial
+    if initial then cfg.equipped = initial end
+
+    macroDropdown = macroSec:Dropdown({
+        Title = "Макрос",
+        Values = (#names > 0) and names or { "—" },
+        Value = initial or "—",
+        Callback = function(v)
+            -- идемпотентно: Select/Refresh у WindUI синхронно дёргают Callback,
+            -- поэтому реагируем только на РЕАЛЬНУЮ смену макроса (иначе рекурсия)
+            if v ~= "—" and v ~= cfg.equipped then setEquipped(v) end
+        end,
+    })
+
+    macroSec:Divider()
+
+    macroSec:Button({
+        Title = "Юниты макроса",
+        Desc = "Показать, какие башни использует выбранный макрос",
+        Callback = function()
+            local name = ui.refs.macroName or cfg.equipped
+            notify("Юниты макроса", name and (name .. ": " .. macroUnitsText(name)) or "макрос не выбран")
+        end,
+    })
+
+    macroSec:Button({
+        Title = "Экипировано сейчас",
+        Desc = "Текущие слоты лоадаута из DataLibrary",
+        Callback = function()
+            notify("Лоадаут", currentLoadoutText())
+        end,
+    })
+
+    macroSec:Button({
+        Title = "Проверить экипировку",
+        Desc = "Покажет, какие юниты макроса уже стоят и какие можно поставить",
+        Callback = function()
+            local name = ui.refs.macroName or cfg.equipped
+            notify("Экипировка макроса", name and equipPlanText(name) or "макрос не выбран")
+        end,
+    })
+
+    macroSec:Button({
+        Title = "Экипировать юнитов макроса",
+        Desc = "Работает в лобби, где доступна экипировка",
+        Callback = function()
+            local name = ui.refs.macroName or cfg.equipped
+            local ok, info = equipUnitsForMacro(name)
+            notify("Авто-экипировка", ok and ("готово: " .. info) or ("не удалось: " .. info))
+        end,
+    })
+
+    macroSec:Toggle({
+        Title = "Авто-экипировка юнитов",
+        Desc = "При выборе макроса экипировать нужные ему башни (в лобби)",
+        Value = cfg.autoEquipUnits,
+        Callback = function(v) cfg.autoEquipUnits = v; markDirty() end,
+    })
+
+    local function refreshMacros()
+        local list = listMacros()
+        if #list == 0 then list = { "—" } end
+        pcall(function() macroDropdown:Refresh(list) end)
+        if ui.refs.macroName then pcall(function() macroDropdown:Select(ui.refs.macroName) end) end
+    end
+
+    Recorder.onFinish = function(data)
+        if #data.Actions == 0 then
+            notify("Запись", "Пустая запись — не сохраняю, чтобы не затереть макрос")
+            refreshMacros()
+            return
+        end
+        if saveMacro(data.Name, data) then
+            notify("Запись", string.format("«%s»: %d действий", data.Name, #data.Actions))
+            setEquipped(data.Name)
+            if Webhook.event("record") then
+                task.spawn(function()
+                    Webhook.send("Макрос записан", string.format("«%s» — %d действий", data.Name, #data.Actions), {
+                        { name = "Карта", value = tostring(data.Map or "?"), inline = true },
+                        { name = "Сложность", value = tostring(data.Difficulty or "?"), inline = true },
+                        { name = "Старт с волны", value = tostring(data.StartedWave or "?"), inline = true },
+                    }, 3066993)
+                end)
+            end
+        end
+        refreshMacros()
+    end
+
+    local recordToggle
+    recordToggle = macroSec:Toggle({
+        Title = "Record",
+        Value = false,
+        Callback = function(v)
+            if v then
+                local ok = Recorder.start(ui.refs.macroName)
+                if not ok then pcall(function() recordToggle:Set(false) end) end
+            else
+                Recorder.stop()
+            end
+        end,
+    })
+
+    Recorder.onAutoStop = function()
+        pcall(function() recordToggle:Set(false) end)
+    end
+
+    local nameInput
+    nameInput = macroSec:Input({
+        Title = "Имя макроса",
+        Value = ui.refs.macroName or "macro",
+        Callback = function(v) ui.refs.macroName = v end,
+    })
+
+    macroSec:Button({
+        Title = "Создать / перезаписать",
+        Callback = function()
+            local name = nameInput and nameInput.Value or ui.refs.macroName
+            if not name or name == "" then notify("Макрос", "Введи имя") return end
+            local data = loadMacro(name) or { Schema = 2, Name = name, Actions = {} }
+            data.Name = name
+            saveMacro(name, data)
+            setEquipped(name)
+            refreshMacros()
+            notify("Макрос", "Создан " .. name)
+        end,
+    })
+
+    macroSec:Button({
+        Title = "Удалить",
+        Callback = function()
+            local name = ui.refs.macroName
+            if not name then return end
+            deleteMacro(name)
+            local left = listMacros()
+            if left[1] then setEquipped(left[1]) else ui.refs.macroName = nil; cfg.equipped = nil end
+            refreshMacros()
+            notify("Макрос", "Удалён " .. name)
+        end,
+    })
+
+    ---------------------------------------------------------------
+    -- Skip
+    ---------------------------------------------------------------
+    local skipTab = Window:Tab({ Title = "Skip", Icon = "skip-forward" })
+    local skipSec = skipTab:Section({ Title = "Скип волн" })
+
+    skipSec:Dropdown({
+        Title = "Режим",
+        Values = { "auto", "macro", "off" },
+        Value = cfg.skipMode,
+        Callback = function(v) cfg.skipMode = v; markDirty() end,
+    })
+
+    local exceptInput
+    exceptInput = skipSec:Input({
+        Title = "Не скипать волны (1, 3, 8)",
+        Value = "",
+        Callback = function(v)
+            cfg.skipExcept = parseWaveList(v)
+        end,
+    })
+
+    skipSec:Button({
+        Title = "Применить список",
+        Callback = function()
+            local text = exceptInput and exceptInput.Value or ""
+            cfg.skipExcept = parseWaveList(text)
+            local n = 0
+            for _ in pairs(cfg.skipExcept) do n = n + 1 end
+            notify("Скип", "Исключений: " .. n)
+        end,
+    })
+
+    skipSec:Paragraph({
+        Title = "Как работает",
+        Content = "auto: скипает всё, кроме списка. macro: не трогает настройку игры. off: выключает AutoSkip.",
+    })
+
+    ---------------------------------------------------------------
+    -- Movement
+    ---------------------------------------------------------------
+    local moveTab = Window:Tab({ Title = "Movement", Icon = "move" })
+    local moveSec = moveTab:Section({ Title = "Запись движения" })
+
+    moveSec:Toggle({
+        Title = "Записывать движение",
+        Desc = "Писать в макрос, куда идёт персонаж",
+        Value = cfg.recordMove,
+        Callback = function(v) cfg.recordMove = v; markDirty() end,
+    })
+
+    moveSec:Toggle({
+        Title = "Повторять движение",
+        Desc = "Ходить по записанным точкам при плейбеке",
+        Value = cfg.playMove,
+        Callback = function(v) cfg.playMove = v; markDirty() end,
+    })
+
+    moveSec:Slider({
+        Title = "Минимальный шаг (стады)",
+        Desc = "Реже точки — короче макрос",
+        Value = { Min = 2, Max = 12, Default = cfg.moveStep },
+        Step = 1,
+        Callback = function(v) cfg.moveStep = v; markDirty() end,
+    })
+
+    local lootSec = moveTab:Section({ Title = "Лут" })
+
+    lootSec:Toggle({
+        Title = "Собирать лут",
+        Desc = "Брать любой дроп на карте и возвращаться назад",
+        Value = cfg.loot,
+        Callback = function(v) cfg.loot = v; markDirty() end,
+    })
+
+    lootSec:Paragraph({
+        Title = "Как это работает",
+        Content = "Движение пишется точками, когда персонаж проходит больше «минимального шага». При плейбеке бот идёт по ним через Humanoid:MoveTo. Лут: если на карте что-то упало и игрок никуда не идёт — бот идёт к дропу, подбирает и возвращается на исходную точку.",
+    })
+
+    ---------------------------------------------------------------
+    -- Humanizer
+    ---------------------------------------------------------------
+    local humanTab = Window:Tab({ Title = "Humanizer", Icon = "sliders" })
+    local humanSec = humanTab:Section({ Title = "Человечность" })
+
+    local slJitterPos = humanSec:Slider({
+        Title = "Разброс позиции (стады)",
+        Desc = "0.45–0.78 — безопасно, юниты не уезжают",
+        Value = { Min = 0.1, Max = 2.0, Default = cfg.jitterPos },
+        Step = 0.01,
+        Callback = function(v) cfg.jitterPos = v; markDirty() end,
+    })
+
+    local slJitterRot = humanSec:Slider({
+        Title = "Разброс поворота (°)",
+        Value = { Min = 0, Max = 10, Default = cfg.jitterRot },
+        Step = 0.1,
+        Callback = function(v) cfg.jitterRot = v; markDirty() end,
+    })
+
+    local slDelayMin = humanSec:Slider({
+        Title = "Задержка после денег, мин (с)",
+        Value = { Min = 0.3, Max = 2.0, Default = cfg.delayMin },
+        Step = 0.1,
+        Callback = function(v)
+            cfg.delayMin = v
+            if cfg.delayMax < cfg.delayMin then cfg.delayMax = cfg.delayMin end
+            markDirty()
+        end,
+    })
+
+    local slDelayMax = humanSec:Slider({
+        Title = "Задержка после денег, макс (с)",
+        Value = { Min = 0.5, Max = 3.0, Default = cfg.delayMax },
+        Step = 0.1,
+        Callback = function(v)
+            cfg.delayMax = v
+            if cfg.delayMin > cfg.delayMax then cfg.delayMin = cfg.delayMax end
+            markDirty()
+        end,
+    })
+
+    ui.refs.sliders = {
+        jitterPos = slJitterPos,
+        jitterRot = slJitterRot,
+        delayMin = slDelayMin,
+        delayMax = slDelayMax,
+    }
+
+    humanSec:Toggle({
+        Title = "Иногда тупить 1–2.5 с",
+        Value = cfg.hesitation,
+        Callback = function(v) cfg.hesitation = v; markDirty() end,
+    })
+
+    ---------------------------------------------------------------
+    -- Stats
+    ---------------------------------------------------------------
+    local statsTab = Window:Tab({ Title = "Stats", Icon = "bar-chart" })
+    local statsSec = statsTab:Section({ Title = "Статистика" })
+
+    statsSec:Button({
+        Title = "Скопировать лог",
+        Callback = function()
+            local text = table.concat(logLines, "\n")
+            pcall(function() setclipboard(text) end)
+            notify("Лог", "Скопирован")
+        end,
+    })
+
+    statsSec:Button({
+        Title = "Сбросить счётчики",
+        Callback = function()
+            HUB.stats = { placed = 0, upgraded = 0, sold = 0, skipped = 0, errors = 0 }
+            HUB.solved, HUB.wrong = 0, 0
+        end,
+    })
+
+    statsSec:Paragraph({
+        Title = "Счётчики",
+        Content = "обновляются в оверлее слева сверху",
+    })
+
+    ---------------------------------------------------------------
+    -- Webhook
+    ---------------------------------------------------------------
+    local whTab = Window:Tab({ Title = "Webhook", Icon = "webhook" })
+    local whSec = whTab:Section({ Title = "Discord вебхук" })
+
+    whSec:Toggle({
+        Title = "Отправлять события",
+        Desc = "Матч завершён, макрос записан, ручные тесты",
+        Value = cfg.webhookOn,
+        Callback = function(v) cfg.webhookOn = v; markDirty() end,
+    })
+
+    local urlInput
+    urlInput = whSec:Input({
+        Title = "URL вебхука",
+        Desc = "Discord → канал → Интеграции → Вебхуки → Копировать URL",
+        Value = cfg.webhookUrl,
+        Placeholder = "https://discord.com/api/webhooks/...",
+        Callback = function(text) cfg.webhookUrl = tostring(text or ""); markDirty() end,
+    })
+
+    whSec:Dropdown({
+        Title = "Какие события",
+        Values = { "all", "match", "record" },
+        Value = cfg.webhookEvents,
+        Callback = function(v) cfg.webhookEvents = v; markDirty() end,
+    })
+
+    whSec:Button({
+        Title = "Тест вебхука",
+        Callback = function()
+            if cfg.webhookUrl == "" then notify("Webhook", "Сначала вставь URL") return end
+            local saved = cfg.webhookOn
+            cfg.webhookOn = true
+            local ok, code = Webhook.send("Тест TTD Hub", "Если ты видишь это сообщение — вебхук работает.", {
+                { name = "Карта", value = tostring(workspace:GetAttribute("Map") or "?"), inline = true },
+                { name = "Волна", value = tostring(getWave()), inline = true },
+                { name = "Cash", value = tostring(getCash()), inline = true },
+            }, 3447003)
+            cfg.webhookOn = saved
+            notify("Webhook", ok and ("отправлено (" .. tostring(code) .. ")") or ("ошибка: " .. tostring(code)))
+        end,
+    })
+
+    whSec:Button({
+        Title = "Позиции юнитов",
+        Desc = "Диагностика: отправит всех своих юнитов и их координаты",
+        Callback = function()
+            if cfg.webhookUrl == "" then notify("Webhook", "Сначала вставь URL") return end
+            local saved = cfg.webhookOn
+            cfg.webhookOn = true
+            local text, n = Webhook.units(true)
+            cfg.webhookOn = saved
+            notify("Webhook", "юнитов: " .. tostring(n))
+            log("позиции юнитов:\n" .. text)
+        end,
+    })
+
+    whSec:Divider()
+
+    whSec:Toggle({
+        Title = "Встроенный авто-экзекут",
+        Desc = "Автозапуск хаба при инжекте. Выключи — файл autoexec удалится",
+        Value = cfg.autoExec,
+        Callback = function(v)
+            cfg.autoExec = v
+            markDirty()
+            local ok, info
+            if v then ok, info = installAutoExec() else ok, info = removeAutoExec() end
+            notify("Авто-экзекут", ok and tostring(info) or ("не удалось: " .. tostring(info)))
+        end,
+    })
+
+    whSec:Button({
+        Title = "Установить авто-экзекут",
+        Desc = "Скопировать свежий хаб в autoexec (включает автозапуск)",
+        Callback = function()
+            cfg.autoExec = true
+            markDirty()
+            local ok, info = installAutoExec()
+            notify("Авто-экзекут", ok and ("установлен: " .. tostring(info)) or ("не удалось: " .. tostring(info)))
+        end,
+    })
+
+    whSec:Button({
+        Title = "Удалить авто-экзекут",
+        Desc = "Убрать файл из autoexec (выключает автозапуск)",
+        Callback = function()
+            cfg.autoExec = false
+            markDirty()
+            local ok, info = removeAutoExec()
+            notify("Авто-экзекут", ok and ("удалён: " .. tostring(info)) or ("не удалось: " .. tostring(info)))
+        end,
+    })
+
+    ui.window = Window
+end
+
+rebuildUI = function()
+    if ui.window then pcall(function() ui.window:Destroy() end) end
+    ui.window = nil
+    local ok, err = pcall(buildUI)
+    if not ok then
+        log("UI rebuild error:", err)
+        notify("UI", "Ошибка пересборки меню: " .. tostring(err))
+    end
+end
+
+local uiOk, uiErr = pcall(buildUI)
+if not uiOk then
+    log("UI error:", uiErr)
+    notify("UI", "Ошибка WindUI: " .. tostring(uiErr))
+end
+
+---------------------------------------------------------------------
+-- авто-перезапуск хаба после телепорта / реджойна
+---------------------------------------------------------------------
+
+local AutoInject = { queued = false }
+
+local SELF_CANDIDATES = { "TTD_Hub_Debug.lua", "TTD_MacroHub_v2.lua", "TTD_Hub.lua", "autoexec/TTD_MacroHub.lua", "autoexec/TTD_Hub_Debug.lua" }
+
+local function findSelfPath()
+    for _, path in ipairs(SELF_CANDIDATES) do
+        local ok, src = pcall(function() return readfile(path) end)
+        if ok and type(src) == "string" and #src > 5000 and src:find("__TTD_HUB", 1, true) then
+            return path
+        end
+    end
+    return nil
+end
+
+queueAutoInject = function(force)
+    if AutoInject.queued and not force then return true end
+    local q = queue_on_teleport or queueonteleport or queue_on_tp or queueontp
+    if type(q) ~= "function" then return false end
+
+    local path = findSelfPath()
+    if not path then
+        log("авто-перезапуск: файл хаба не найден рядом с executor workspace")
+        return false
+    end
+
+    local boot = table.concat({
+        "local ok, src = pcall(function() return readfile(" .. string.format("%q", path) .. ") end)",
+        "if ok and type(src) == 'string' and #src > 5000 then",
+        "    local fn = loadstring(src)",
+        "    if fn then pcall(fn) end",
+        "end",
+    }, "\n")
+
+    local ok = pcall(q, boot)
+    if ok then
+        AutoInject.queued = true
+        log("авто-перезапуск после телепорта: очередь на", path)
+    end
+    return ok
+end
+
+queueAutoInject()
+
+---------------------------------------------------------------------
+-- встроенный авто-экзекут: копия хаба в папке autoexec
+---------------------------------------------------------------------
+
+local AutoExec = { installed = false, queued = false }
+local AUTOEXEC_TARGET = "autoexec/TTD_MacroHub.lua"
+local function autoExecExists()
+    local ok, src = pcall(function() return readfile(AUTOEXEC_TARGET) end)
+    return ok and type(src) == "string" and #src > 5000 and src:find("__TTD_HUB", 1, true) ~= nil
+end
+
+local function hubHasPlayer()
+    local lp = Players.LocalPlayer
+    if not lp then return false end
+    local char = lp.Character
+    if not char then return false end
+    return char:FindFirstChild("HumanoidRootPart") ~= nil
+end
+
+installAutoExec = function()
+    if not cfg.autoExec then return false, "выключено в настройках" end
+
+    -- Сначала убеждаемся, что игрок загрузился (иначе writefile может упасть или написать мусор)
+    local waited = false
+    local tw = tick()
+    while not hubHasPlayer() and tick() - tw < 30 do
+        task.wait(0.5)
+        waited = true
+    end
+    if not hubHasPlayer() then
+        return false, "игрок не загрузился за 30с — авто-экзекут отменён"
+    end
+
+    local path = findSelfPath()
+    if not path then return false, "файл хаба не найденworkspace" end
+    local ok, src = pcall(function() return readfile(path) end)
+    if not ok or type(src) ~= "string" or #src < 5000 then
+        return false, "не удалось прочитать хаб (" .. tostring(#src) .. " байт)"
+    end
+    -- Проверяем, что в хабе есть наш маркер, иначе можем написать мусор
+    if not src:find("__TTD_HUB", 1, true) then
+        return false, "хаб не содержит __TTD_HUB — ничего не записываем"
+    end
+
+    pcall(function() makefolder("autoexec") end)
+    local wok = pcall(function() writefile(AUTOEXEC_TARGET, src) end)
+    if not wok then
+        log("авто-экзекут: writefile ошибка")
+        return false, "writefile не сработал"
+    end
+
+    -- Проверяем, что записалось корректно
+    local ok2, src2 = pcall(function() return readfile(AUTOEXEC_TARGET) end)
+    if not ok2 or not ok2 or #src2 < 5000 then
+        log("авто-экзекут: записанный файл повреждён, удаляем")
+        pcall(function() delfile(AUTOEXEC_TARGET) end)
+        return false, "записанный файл повреждён"
+    end
+
+    AutoExec.installed = true
+    log("авто-экзекут установлен:", AUTOEXEC_TARGET, #src .. " байт")
+    return true, AUTOEXEC_TARGET
+end
+
+removeAutoExec = function()
+    local existed = autoExecExists()
+    local ok = pcall(function() delfile(AUTOEXEC_TARGET) end)
+    AutoExec.installed = false
+    if not existed then return true, "уже отсутствует" end
+    if ok then
+        log("авто-экзекут удалён:", AUTOEXEC_TARGET)
+        return true, "удалён"
+    end
+    return false, "не удалось удалить (файл мог быть открыт)"
+end
+
+-- при загрузке: включён — ставим свежую копию, выключен — убираем файл
+task.defer(function()
+    if cfg.autoExec then
+        local ok, info = installAutoExec()
+        if ok then log("авто-экзекут:", info) else log("авто-экзекут не установлен:", info) end
+    else
+        local ok, info = removeAutoExec()
+        log("авто-экзекут выключен:", tostring(info))
+    end
+end)
+
+-- в лобби сразу экипируем юнитов сохранённого макроса
+if cfg.autoEquipUnits and cfg.equipped and findEquipRemote() then
+    task.defer(function()
+        local ok, info = equipUnitsForMacro(cfg.equipped)
+        if ok then notify("Авто-экипировка", info) else log("авто-экипировка:", info) end
+    end)
+end
+
+---------------------------------------------------------------------
+-- тестовый API (для отладки через MCP)
+---------------------------------------------------------------------
+
+HUB.api = {
+    startRecord = function(name) return Recorder.start(name or "test") end,
+    stopRecord = function()
+        local data = Recorder.stop()
+        if data then HUB.lastMacro = data end
+        return data
+    end,
+    lastMacro = function() return HUB.lastMacro end,
+    play = function(name)
+        local data = loadMacro(name or "test")
+        if not data then return false end
+        return Playback.start(data.Actions)
+    end,
+    stop = function() Playback.stop() end,
+    setSkip = function(mode) cfg.skipMode = mode end,
+    state = function()
+        return {
+            recording = Recorder.active,
+            playing = Playback.running,
+            recorded = #Recorder.actions,
+            idx = Playback.idx,
+            total = #Playback.actions,
+            cash = getCash(),
+            wave = getWave(),
+            skip = cfg.skipMode,
+            autoPlay = cfg.autoPlay,
+            afterMatch = cfg.afterMatch,
+            recordMove = cfg.recordMove,
+            playMove = cfg.playMove,
+            moveStep = cfg.moveStep,
+            jitterPos = cfg.jitterPos,
+            jitterRot = cfg.jitterRot,
+            speed = cfg.speed,
+            autoAbilities = cfg.autoAbilities,
+            equipped = cfg.equipped,
+            config = cfg.configName,
+            solved = HUB.solved,
+            wrong = HUB.wrong,
+            stats = HUB.stats,
+        }
+    end,
+    config = cfg,
+    saveConfig = function(name) return saveConfig(name or cfg.configName) end,
+    loadConfig = function(name)
+        local ok = loadConfig(name)
+        if ok and rebuildUI then task.defer(rebuildUI) end
+        return ok
+    end,
+    listConfigs = listConfigs,
+    equip = function(name)
+        cfg.equipped = name
+        ui.refs.macroName = name
+        saveConfig(cfg.configName)
+        return true
+    end,
+    setEquipped = function(name)
+        if ui.refs.setEquipped then return ui.refs.setEquipped(name) end
+        return false, "UI не построен"
+    end,
+    setSlider = function(name, value)
+        local s = ui.refs.sliders and ui.refs.sliders[name]
+        if not s then return false end
+        local ok, err = pcall(function() s:Set(value) end)
+        return ok, err
+    end,
+    record = function(name)
+        return Recorder.start(name or cfg.equipped or "macro")
+    end,
+    recordStop = function() return Recorder.stop() end,
+    recordInfo = function()
+        return {
+            active = Recorder.active,
+            count = #Recorder.actions,
+            name = Recorder.name,
+            wave = Recorder.startedWave,
+            kinds = (function()
+                local t = {}
+                for _, a in ipairs(Recorder.actions) do
+                    t[a.Kind] = (t[a.Kind] or 0) + 1
+                end
+                return t
+            end)(),
+        }
+    end,
+    play = function(name)
+        local data = loadMacro(name or cfg.equipped or "")
+        if not data then return false, "нет макроса" end
+        return Playback.start(data.Actions or data)
+    end,
+    playStop = function() Playback.stop() return true end,
+    saveMacro = function(name, data) return saveMacro(name, data) end,
+    loadMacro = function(name) return loadMacro(name) end,
+    listMacros = function() return listMacros() end,
+    macroUnits = function(name) return macroUnits(name) end,
+    macroUnitsText = function(name) return macroUnitsText(name) end,
+    missingUnits = function(name)
+        local data = loadMacro(name or cfg.equipped or "")
+        if not data then return {} end
+        return missingUnitsForActions(data.Actions or {})
+    end,
+    loadout = function() return currentLoadout() end,
+    loadoutText = function() return currentLoadoutText() end,
+    equipUnits = function(name) return equipUnitsForMacro(name) end,
+    equipPlan = function(name) return equipPlan(name) end,
+    equipPlanText = function(name) return equipPlanText(name) end,
+    equipRemote = function()
+        local r = findEquipRemote()
+        return r and r:GetFullName() or nil
+    end,
+    lootHome = function() return Loot.home, Loot.busy end,
+    autoInject = function() return queueAutoInject and queueAutoInject(true) or false end,
+    autoExec = function() return installAutoExec() end,
+    autoExecRemove = function() return removeAutoExec() end,
+    autoExecStatus = function()
+        return { enabled = cfg.autoExec, exists = autoExecExists(), installed = AutoExec.installed }
+    end,
+    webhookTest = function()
+        local saved = cfg.webhookOn
+        cfg.webhookOn = true
+        local ok, code = Webhook.send("Тест TTD Hub", "Проверка вебхука из API.", {
+            { name = "Карта", value = tostring(workspace:GetAttribute("Map") or "?"), inline = true },
+            { name = "Волна", value = tostring(getWave()), inline = true },
+        }, 3447003)
+        cfg.webhookOn = saved
+        return ok, code
+    end,
+    webhookUnits = function(send)
+        local saved = cfg.webhookOn
+        if send ~= false then cfg.webhookOn = true end
+        local text, n = Webhook.units(send ~= false)
+        cfg.webhookOn = saved
+        return text, n
+    end,
+    webhookLast = function() return Webhook.last end,
+    fireAfter = function(kind)
+        return sendResults(kind or cfg.afterMatch)
+    end,
+    fireShown = function()
+        return sendResults("Shown")
+    end,
+    matchEnd = function()
+        return { at = MatchEnd.at, phase = MatchEnd.phase, attempts = MatchEnd.attempts, result = MatchEnd.result, shown = MatchEnd.shown }
+    end,
+    testMove = function(x, y, z)
+        local hum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+        if not hum then return false end
+        hum:MoveTo(Vector3.new(x, y, z))
+        return true
+    end,
+    walk = function(x, y, z) return Playback.start({ { Kind = "Move", Pos = { x, y, z } } }) end,
+}
+
+log("hub loaded, stage 2")
+
+---------------------------------------------------------------------
+-- destroy
+---------------------------------------------------------------------
+
+HUB.Destroy = function()
+    if not HUB.alive then return end
+    if Recorder.active then pcall(function() Recorder.stop() end) end
+    pcall(saveConfig, cfg.configName)
+    HUB.alive = false
+    Playback.running = false
+    Recorder.active = false
+
+    if Captcha.conn then pcall(function() Captcha.conn:Disconnect() end) end
+    if overlayGui then pcall(function() overlayGui:Destroy() end) end
+    if ui.window then pcall(function() ui.window:Destroy() end) end
+
+    if getgenv().__TTD_HUB == HUB then
+        getgenv().__TTD_HUB = nil
+    end
+    log("hub destroyed")
+end
