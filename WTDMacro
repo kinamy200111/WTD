@@ -9,36 +9,46 @@ local GuiService = game:GetService("GuiService")
 
 -- Авто-экзекут часто стартует ДО того, как игрок загрузился, и хаб падает.
 -- Ждём персонажа, PlayerGui, Remotes и данные, иначе выходим без ошибки.
+-- Функция теперь толерантна: каждая проверка имеет свой таймаут, и мы не виснем вечно.
 local function hubWaitPlayer()
     local lp = Players.LocalPlayer
     if not lp then
         local ok, res = pcall(function() return Players:WaitForChild("LocalPlayer", 30) end)
-        if not ok or not res then return false end
+        if not ok or not res then return false, "LocalPlayer не найден" end
         lp = res
     end
 
+    -- Персонаж может появляться после LocalPlayer
     local char = lp.Character
     if not char then
-        local ok, res = pcall(function() return lp:WaitForChild("Character", 30) end)
-        if not ok or not res then return false end
-        char = res
+        char = lp:FindFirstChild("Character")
     end
-    if not char:FindFirstChild("HumanoidRootPart") then
-        local ok = pcall(function() char:WaitForChild("HumanoidRootPart", 30) end)
-        if not ok then return false end
+    if not char then
+        local ok, res = pcall(function() return lp:WaitForChild("Character", 20) end)
+        if not ok or not res then return false, "Character не найден" end
     end
 
+    -- HumanoidRootPart может быть нулём в первом каре, ждём осторожно
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then
+        local ok = pcall(function() hrp = char:WaitForChild("HumanoidRootPart", 15) end)
+        if not ok then return false, "HumanoidRootPart не найден" end
+    end
+
+    -- PlayerGui
     if not lp:FindFirstChild("PlayerGui") then
-        local ok = pcall(function() lp:WaitForChild("PlayerGui", 30) end)
-        if not ok then return false end
+        local ok = pcall(function() lp:WaitForChild("PlayerGui", 15) end)
+        if not ok then return false, "PlayerGui не найден" end
     end
 
+    -- Remotes
+    local RS = game:GetService("ReplicatedStorage")
     if not RS:FindFirstChild("Remotes") then
-        local ok = pcall(function() RS:WaitForChild("Remotes", 30) end)
-        if not ok then return false end
+        local ok = pcall(function() RS:WaitForChild("Remotes", 15) end)
+        if not ok then return false, "ReplicatedStorage.Remotes не найден" end
     end
 
-    -- DataLibrary может грузиться дольше; ждём максимум 15с и не виснем
+    -- DataLibrary: даём 15 секунд на компиляцию/загрузку, не виснем вечно
     local dataReady = false
     task.spawn(function()
         pcall(function()
@@ -48,7 +58,8 @@ local function hubWaitPlayer()
         dataReady = true
     end)
     local t0 = os.clock()
-    while not dataReady and os.clock() - t0 < 15 do task.wait(0.1) end
+    while not dataReady and os.clock() - t0 < 15 do task.wait(0.2) end
+    -- Даже если DataLibrary не загрузился — не завершаем хаб, просто продолжаем
 
     return true
 end
