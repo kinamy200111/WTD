@@ -1946,16 +1946,72 @@ end
 -- Auto-Use абилок у своих башен
 ---------------------------------------------------------------------
 
-local Abilities = { done = {}, nextAt = 0 }
+-- ВАЖНО (проверено в живом матче):
+-- UpdateAbilityAutoUse принимает ИМЯ абилки, а не true/false.
+--   FireServer(uid, "Spear Rush") -> включает (повторный вызов выключает)
+-- Состояние сервер пишет в атрибут SharedDataConfig.AutoUseTable — JSON-массив
+-- включённых имён. Поэтому мы не «шлём true», а держим AutoUseTable в синхроне
+-- с данными игры: включаем только абилки с AutoUse = true на текущем уровне башни.
+local Abilities = { nextAt = 0, token = nil, cache = {}, pending = {}, notified = {} }
+
+local TowerDataLib
+local function getTowerData()
+    if TowerDataLib then return TowerDataLib end
+    local ok, m = pcall(require, RS.SharedModules.Libraries.TowerData)
+    if ok and m then TowerDataLib = m end
+    return TowerDataLib
+end
+
+-- nil — данных пока нет (модуль не прогрелся), {} — авто-абилок нет,
+-- {имена...} — абилки на этом уровне, которые игра сама прожимает
+local function autoUseNames(unit, level)
+    local td = getTowerData()
+    if not td or type(level) ~= "number" or level < 1 then return {} end
+    local key = unit .. "#" .. level
+    if Abilities.cache[key] then return Abilities.cache[key] end
+
+    local okN, count = pcall(function() return td.ReturnLevelCount(unit) end)
+    if not okN or type(count) ~= "number" or count <= 0 then return nil end
+
+    local names = {}
+    pcall(function()
+        for _, ab in ipairs(td.ReturnAbilityList(unit, level) or {}) do
+            local st = td.ReturnAbilityStats(unit, level, ab)
+            if type(st) == "table" and st.AutoUse == true then
+                names[#names + 1] = tostring(ab)
+            end
+        end
+    end)
+    Abilities.cache[key] = names
+    return names
+end
+
+-- что уже включено на башне; nil — башня ещё не готова
+local function enabledAbilities(t)
+    local sdc = t.SharedDataConfig
+    if not sdc then return nil end
+    local ok, raw = pcall(function() return sdc:GetAttribute("AutoUseTable") end)
+    if not ok then return nil end
+    if type(raw) ~= "string" or raw == "" then return {} end
+    local ok2, arr = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not ok2 or type(arr) ~= "table" then return {} end
+    local set = {}
+    for _, name in ipairs(arr) do set[tostring(name)] = true end
+    return set
+end
 
 local function abilitiesTick()
-    if not cfg.autoAbilities then return end
-    if os.clock() < Abilities.nextAt then return end
-    Abilities.nextAt = os.clock() + 2.0
-    if not matchStartedAt() then
-        if next(Abilities.done) then Abilities.done = {} end
-        return
+    -- сбрасываем состояние только при смене матча, а не при мигании атрибута
+    local token = matchStartedAt()
+    if token ~= Abilities.token then
+        Abilities.token = token
+        Abilities.pending = {}
+        Abilities.notified = {}
     end
+
+    if not cfg.autoAbilities or not token then return end
+    if os.clock() < Abilities.nextAt then return end
+    Abilities.nextAt = os.clock() + 1.0
 
     local ev = Events or (Remotes and Remotes:FindFirstChild("Events"))
     if ev then Events = ev end
@@ -1967,15 +2023,33 @@ local function abilitiesTick()
     local ok, list = pcall(function() return mod.ReturnAllTowers() end)
     if not ok or type(list) ~= "table" then return end
 
+    local now = os.clock()
     for id, t in pairs(list) do
         if t and t.Owner == lp then
-            -- абилки появляются только на определённом уровне (у Screen Woman — на последнем),
-            -- поэтому шлём заново при каждом изменении уровня башни
+            local unit = tostring(t.Name)
             local lvl = tonumber(t.Level) or 0
-            if Abilities.done[id] ~= lvl then
-                Abilities.done[id] = lvl
-                pcall(function() rem:FireServer(id, true) end)
-                log("auto-use запрос:", tostring(t.Name), "ур.", lvl)
+            local want = autoUseNames(unit, lvl)
+            local have = (want and #want > 0) and enabledAbilities(t) or nil
+
+            if have then
+                for _, ab in ipairs(want) do
+                    local pkey = id .. "|" .. ab
+                    if have[ab] then
+                        Abilities.pending[pkey] = nil
+                    else
+                        local sentAt = Abilities.pending[pkey]
+                        -- 6 с ожидания ответа сервера, иначе рискуем переключить обратно
+                        if not sentAt or (now - sentAt) > 6 then
+                            Abilities.pending[pkey] = now
+                            local fired = pcall(function() rem:FireServer(id, ab) end)
+                            local lkey = pkey .. "@" .. lvl
+                            if fired and not Abilities.notified[lkey] then
+                                Abilities.notified[lkey] = true
+                                log("auto-use:", unit, "ур." .. lvl, "->", ab)
+                            end
+                        end
+                    end
+                end
             end
         end
     end
