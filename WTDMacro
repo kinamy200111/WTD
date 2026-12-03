@@ -123,7 +123,7 @@ local cfg = {
     webhookOn = false,        -- отправлять события в Discord webhook
     webhookUrl = "",          -- URL вебхука
     webhookEvents = "all",    -- all | match | record
-    autoExec = true,          -- встроенный авто-экзекут (копия хаба в autoexec)
+    autoExec = false,          -- встроенный авто-экзекут (копия хаба в autoexec)
     autoEquipUnits = true,    -- авто-экипировка юнитов, нужных макросу
 }
 
