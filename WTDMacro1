@@ -7,7 +7,7 @@ local RS = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local GuiService = game:GetService("GuiService")
 
--- Авто-экзекут часто стартует ДО того, как игрок загрузился, и хаб падает.
+-- Хаб может стартовать ДО того, как игрок загрузился, и упасть.
 -- Ждём персонажа, PlayerGui, Remotes и данные, иначе выходим без ошибки.
 -- Функция теперь толерантна: каждая проверка имеет свой таймаут, и мы не виснем вечно.
 local function hubWaitPlayer()
@@ -69,8 +69,31 @@ if not hubWaitPlayer() then
     return
 end
 
-if getgenv().__TTD_HUB and getgenv().__TTD_HUB.Destroy then
-    pcall(getgenv().__TTD_HUB.Destroy)
+-- единственный экземпляр хаба: предыдущий должен умереть целиком, вместе с окном.
+-- Если он ещё грузится (Destroy не назначен), ждём его регистрации, но недолго.
+do
+    local prev = getgenv().__TTD_HUB
+    if prev then
+        if type(prev.Destroy) ~= "function" and prev.loading then
+            local t0 = os.clock()
+            while type(prev.Destroy) ~= "function" and prev.loading and os.clock() - t0 < 10 do
+                task.wait(0.1)
+            end
+        end
+        if type(prev.Destroy) == "function" then pcall(prev.Destroy) end
+        if getgenv().__TTD_HUB == prev then getgenv().__TTD_HUB = nil end
+    end
+
+    -- подчистить окна от «мёртвых» копий, у которых уже нет живого владельца
+    pcall(function()
+        local container = (gethui and gethui()) or Players.LocalPlayer.PlayerGui
+        if not container then return end
+        for _, c in ipairs(container:GetChildren()) do
+            if c:IsA("ScreenGui") and (c.Name == "TTDHubStatus" or c.Name == "WindUI") then
+                pcall(function() c:Destroy() end)
+            end
+        end
+    end)
 end
 
 local lp = Players.LocalPlayer
@@ -78,6 +101,7 @@ local lp = Players.LocalPlayer
 local HUB = {
     version = "stage2",
     alive = true,
+    loading = true,
     solved = 0,
     wrong = 0,
     stats = { placed = 0, upgraded = 0, sold = 0, skipped = 0, errors = 0 },
@@ -113,7 +137,10 @@ local cfg = {
 
     loot = false,
     lootRadius = 8,           -- оставлено для совместимости (лут берём любой)
+    waitDrops = true,         -- перед выходом из матча подобрать оставшиеся предметы
     autoAbilities = true,     -- Auto-Use для башен с абилками
+
+    waitMoney = false,        -- не пропускать шаг, если денег не хватает (ждать до конца матча)
 
     equipped = nil,           -- экипированный макрос
     configName = "default",
@@ -123,7 +150,6 @@ local cfg = {
     webhookOn = false,        -- отправлять события в Discord webhook
     webhookUrl = "",          -- URL вебхука
     webhookEvents = "all",    -- all | match | record
-    autoExec = true,          -- встроенный авто-экзекут (копия хаба в autoexec)
     autoEquipUnits = true,    -- авто-экипировка юнитов, нужных макросу
 }
 
@@ -315,8 +341,45 @@ end
 local CONFIG_DIR = "TTD_Hub/Configs"
 local CONFIG_LAST = "TTD_Hub/last.txt"
 
+-- эталон настроек. При загрузке профиля сначала сбрасываемся к нему: иначе
+-- поля, которых нет в файле, тянули бы значения из предыдущего профиля.
+local CFG_DEFAULTS = {}
+for k, v in pairs(cfg) do
+    if type(v) == "table" then
+        local copy = {}
+        for kk, vv in pairs(v) do copy[kk] = vv end
+        CFG_DEFAULTS[k] = copy
+    else
+        CFG_DEFAULTS[k] = v
+    end
+end
+
+local function resetCfg()
+    for k, v in pairs(CFG_DEFAULTS) do
+        if type(v) == "table" then
+            local copy = {}
+            for kk, vv in pairs(v) do copy[kk] = vv end
+            cfg[k] = copy
+        else
+            cfg[k] = v
+        end
+    end
+    cfg.equipped = nil -- pairs() пропускает nil, поэтому руками
+end
+
+-- имя профиля: без .json, без слэшей и запрещённых символов
+local function sanitizeConfigName(name)
+    name = tostring(name or "")
+    name = name:gsub("%.json$", "")
+    name = name:gsub("^%s+", ""):gsub("%s+$", "")
+    name = name:gsub("[\\/:*?\"<>|]", "_")
+    if #name > 48 then name = name:sub(1, 48) end
+    if name == "" then name = "default" end
+    return name
+end
+
 local function configPath(name)
-    return CONFIG_DIR .. "/" .. name .. ".json"
+    return CONFIG_DIR .. "/" .. sanitizeConfigName(name) .. ".json"
 end
 
 local function ensureConfigDir()
@@ -346,7 +409,9 @@ local function cfgToTable()
         MoveStep = cfg.moveStep,
         Loot = cfg.loot,
         LootRadius = cfg.lootRadius,
+        WaitDrops = cfg.waitDrops,
         AutoAbilities = cfg.autoAbilities,
+        WaitMoney = cfg.waitMoney,
         Equipped = cfg.equipped,
         ConfigName = cfg.configName,
         AutoSave = cfg.autoSave,
@@ -354,7 +419,6 @@ local function cfgToTable()
         WebhookOn = cfg.webhookOn,
         WebhookUrl = cfg.webhookUrl,
         WebhookEvents = cfg.webhookEvents,
-        AutoExec = cfg.autoExec,
         AutoEquipUnits = cfg.autoEquipUnits,
     }
 end
@@ -385,44 +449,64 @@ local function applyConfig(t)
     cfg.moveStep = math.clamp(n(t.MoveStep, cfg.moveStep), 1, 20)
     cfg.loot = b(t.Loot, cfg.loot)
     cfg.lootRadius = math.clamp(n(t.LootRadius, cfg.lootRadius), 5, 200)
+    cfg.waitDrops = b(t.WaitDrops, cfg.waitDrops)
     cfg.autoAbilities = b(t.AutoAbilities, cfg.autoAbilities)
+    cfg.waitMoney = b(t.WaitMoney, cfg.waitMoney)
     cfg.equipped = s(t.Equipped, cfg.equipped)
     cfg.autoSave = b(t.AutoSave, cfg.autoSave)
     cfg.autoLoad = b(t.AutoLoad, cfg.autoLoad)
     cfg.webhookOn = b(t.WebhookOn, cfg.webhookOn)
     cfg.webhookUrl = s(t.WebhookUrl, cfg.webhookUrl)
     cfg.webhookEvents = s(t.WebhookEvents, cfg.webhookEvents)
-    cfg.autoExec = b(t.AutoExec, cfg.autoExec)
     cfg.autoEquipUnits = b(t.AutoEquipUnits, cfg.autoEquipUnits)
     return true
 end
 
 local function saveConfig(name)
-    name = tostring(name or cfg.configName or "default")
-    if name == "" then name = "default" end
+    name = sanitizeConfigName(name or cfg.configName or "default")
     cfg.configName = name
     ensureConfigDir()
     local ok, json = pcall(function() return HttpService:JSONEncode(cfgToTable()) end)
-    if not ok then log("config encode failed:", json) return false end
-    local wok = pcall(function() writefile(configPath(name), json) end)
-    if not wok then log("config write failed:", name) return false end
+    if not ok or type(json) ~= "string" then
+        log("config encode failed:", tostring(json))
+        return false, "не удалось сериализовать"
+    end
+    local path = configPath(name)
+    local wok = pcall(function() writefile(path, json) end)
+    if not wok then
+        log("config write failed:", name)
+        return false, "writefile не сработал"
+    end
+    -- контрольное чтение: ловим обрезанную/пустую запись сразу
+    local rok, back = pcall(function() return readfile(path) end)
+    if not rok or type(back) ~= "string" or back:sub(1, 1) ~= "{" then
+        log("config verify failed:", name)
+        return false, "файл записался криво"
+    end
+    pcall(function() writefile(CONFIG_LAST, name) end)
+    return true, path
+end
+
+local function loadConfig(name)
+    name = sanitizeConfigName(name)
+    local txt
+    local ok = pcall(function() txt = readfile(configPath(name)) end)
+    if not ok or type(txt) ~= "string" or #txt < 2 then
+        return false, "профиль не найден"
+    end
+    local okd, data = pcall(function() return HttpService:JSONDecode(txt) end)
+    if not okd or type(data) ~= "table" then
+        return false, "битый JSON в профиле"
+    end
+    resetCfg()
+    applyConfig(data)
+    cfg.configName = name
     pcall(function() writefile(CONFIG_LAST, name) end)
     return true
 end
 
-local function loadConfig(name)
-    local txt
-    local ok = pcall(function() txt = readfile(configPath(name)) end)
-    if not ok or type(txt) ~= "string" then return false end
-    local okd, data = pcall(function() return HttpService:JSONDecode(txt) end)
-    if not okd then return false end
-    cfg.configName = name
-    local applied = applyConfig(data)
-    if applied then pcall(function() writefile(CONFIG_LAST, name) end) end
-    return applied
-end
-
 local function listConfigs()
+    ensureConfigDir()
     local names, seen = {}, {}
     local ok, files = pcall(function() return listfiles(CONFIG_DIR) end)
     if ok and type(files) == "table" then
@@ -432,26 +516,45 @@ local function listConfigs()
         end
     end
     table.sort(names)
+    if #names == 0 then names[1] = cfg.configName or "default" end
     return names
 end
 
 local function deleteConfig(name)
-    pcall(function() delfile(configPath(name)) end)
+    name = sanitizeConfigName(name)
+    if name == cfg.configName then
+        return false, "нельзя удалить активный профиль"
+    end
+    local existed = false
+    pcall(function() existed = isfile(configPath(name)) end)
+    local ok = pcall(function() delfile(configPath(name)) end)
+    if not ok then return false, "не удалось удалить" end
+    return true, existed and "удалён" or "уже отсутствовал"
 end
 
+-- автосохранение: одно отложенное сохранение, привязанное к имени профиля
 local savePending = false
+local savePendingName = nil
+
+local function flushSave()
+    if not savePending then return end
+    savePending = false
+    local name = savePendingName or cfg.configName
+    savePendingName = nil
+    if cfg.autoSave then saveConfig(name) end
+end
+
 local function markDirty()
     if not cfg.autoSave then return end
+    savePendingName = cfg.configName
     if savePending then return end
     savePending = true
-    task.delay(0.8, function()
-        savePending = false
-        saveConfig(cfg.configName)
-    end)
+    task.delay(0.5, flushSave)
 end
 
 -- авто-загрузка конфига на старте
 do
+    ensureConfigDir()
     local last
     pcall(function() last = readfile(CONFIG_LAST) end)
     if type(last) == "string" then last = (last:gsub("%s+$", "")) end
@@ -464,12 +567,14 @@ do
         end
         local allow = not (type(data) == "table" and data.AutoLoad == false)
         if allow then
-            if loadConfig(last) then log("конфиг загружен:", last) end
+            local okL, why = loadConfig(last)
+            if okL then log("конфиг загружен:", last) else log("конфиг не загружен:", last, why) end
         else
             cfg.configName = last
         end
     else
-        pcall(function() loadConfig("default") end)
+        local okL = loadConfig("default")
+        if not okL then saveConfig("default") end
     end
 end
 
@@ -508,6 +613,15 @@ local function getTowerManager()
     local ok, m = pcall(require, RS.SharedModules.Global.TowerManager_CLIENT)
     if ok and m then TowerManager = m end
     return TowerManager
+end
+
+-- данные башен (абилки по уровням) — один require на сессию
+local TowerDataLib
+local function getTowerData()
+    if TowerDataLib then return TowerDataLib end
+    local ok, m = pcall(require, RS.SharedModules.Libraries.TowerData)
+    if ok and m then TowerDataLib = m end
+    return TowerDataLib
 end
 
 -- текущая экипировка (слоты лобби), из DataLibrary
@@ -1168,12 +1282,30 @@ Playback = {
 
 local function waitCash(cost, timeout)
     if cost <= 0 then return true end
+    if getCash() >= cost then return true end
+
+    -- «ждать до упора»: деньги — не причина пропуска шага.
+    -- Выходим только если плейбек остановили или матч закончился.
+    if cfg.waitMoney then
+        local saidAt = 0
+        while Playback.running do
+            if getCash() >= cost then return true end
+            if os.clock() - saidAt > 10 then
+                saidAt = os.clock()
+                log(string.format("ждём деньги: нужно $%s, есть $%s",
+                    tostring(math.floor(cost)), tostring(getCash())))
+            end
+            task.wait(0.25)
+        end
+        return getCash() >= cost
+    end
+
     local t0 = os.clock()
     while Playback.running and os.clock() - t0 < (timeout or 180) do
         if getCash() >= cost then return true end
         task.wait(0.1)
     end
-    return false
+    return getCash() >= cost
 end
 
 local function humanDelay()
@@ -1302,6 +1434,19 @@ local function doTarget(uid, want)
     return false
 end
 
+-- встать со скамейки/стула: Sit = false, при отказе — прыжок
+local function standUp(hum)
+    hum = hum or (lp.Character and lp.Character:FindFirstChildOfClass("Humanoid"))
+    if not hum or not hum.Sit then return false end
+    pcall(function() hum.Sit = false end)
+    task.wait(0.15)
+    if hum.Sit then
+        pcall(function() hum.Jump = true end)
+        task.wait(0.2)
+    end
+    return not hum.Sit
+end
+
 local function doMove(a)
     if not cfg.playMove then return true end
     local char = lp.Character
@@ -1321,12 +1466,51 @@ local function doMove(a)
 
     local timeout = math.clamp((okd and d0 or 30) / 10, 1.5, 15)
     local t0 = os.clock()
+    local best = okd and d0 or math.huge
+    local lastProgress = t0
+    local lastPush = t0
+    local unsticks = 0
     pcall(function() hum:MoveTo(target) end)
 
     while Playback.running and os.clock() - t0 < timeout do
         if not hrp.Parent or not hum.Parent then break end
+        local now = os.clock()
         local ok, d = pcall(dist)
         if ok and d < 4 then break end
+
+        -- случайно сел на скамейку/стул — встаём и продолжаем идти
+        if hum.Sit then
+            standUp(hum)
+            lastProgress = now
+            pcall(function() hum:MoveTo(target) end)
+        end
+
+        if ok and d < best - 0.5 then
+            best = d
+            lastProgress = now
+        end
+
+        if now - lastProgress > 1.2 and unsticks < 4 then
+            -- застряли: прыжок + короткий шаг в сторону, потом снова к цели
+            unsticks = unsticks + 1
+            lastProgress = now
+            local p = hrp.Position
+            local flat = Vector3.new(p.X, target.Y, p.Z)
+            local dir = target - flat
+            pcall(function() hum.Jump = true end)
+            if dir.Magnitude > 0.5 then
+                local side = Vector3.new(-dir.Z, 0, dir.X).Unit
+                pcall(function() hum:MoveTo(p + side * (3 + rnd(0, 2))) end)
+                task.wait(0.35)
+            end
+            pcall(function() hum:MoveTo(target) end)
+            lastPush = os.clock()
+        elseif now - lastPush > 0.6 then
+            -- humanoid отменяет MoveTo после прыжка/столкновения
+            lastPush = now
+            pcall(function() hum:MoveTo(target) end)
+        end
+
         task.wait(0.08)
     end
     return true
@@ -1335,7 +1519,7 @@ end
 local function step(a)
     if a.Kind == "Place" then
         if not waitCash(a.Cost or 0) then
-            log("place: не хватило денег, пропуск", a.Unit)
+            if Playback.running then log("place: не хватило денег, пропуск", a.Unit) end
             return
         end
         humanDelay()
@@ -1348,7 +1532,7 @@ local function step(a)
             return
         end
         if not waitCash(a.Cost or 0) then
-            log("upgrade: не хватило денег, пропуск", tostring(a.Handle))
+            if Playback.running then log("upgrade: не хватило денег, пропуск", tostring(a.Handle)) end
             return
         end
         humanDelay()
@@ -1625,7 +1809,7 @@ end)
 -- голос / ready / лобби
 ---------------------------------------------------------------------
 
-local Auto = { voted = false, votePending = false, readied = false, readyPending = false, lastMatch = nil, lastLobby = 0 }
+local Auto = { voted = false, votePending = false, readied = false, readyPending = false, lastMatch = nil, lastLobby = 0, lobbyBusy = false, startPressed = nil }
 
 local function fireVote()
     if not Events or Auto.voted or Auto.votePending then return end
@@ -1651,57 +1835,192 @@ local function fireReady()
     end)
 end
 
-local function clickObject(obj)
-    if not obj then return false end
-    local active = true
-    if isrbxactive then
-        local ok, v = pcall(isrbxactive)
-        active = ok and v or false
+-- Автозаход в матч целиком через ремоуты, без кликов по интерфейсу.
+-- Порядок как у игрока: сесть в свободный вертолёт -> выбрать карту ->
+-- Friend Only + Skip Cutscene -> Select (подтвердить) -> Start.
+
+local function lobbyHeliFolder()
+    local lobby = workspace:FindFirstChild("Lobby")
+    local chars = lobby and lobby:FindFirstChild("Characters")
+    return chars and chars:FindFirstChild("CamHelisOutside")
+end
+
+local function heliPlayerList(model)
+    local raw = model:GetAttribute("PlayerList")
+    local ok, list = pcall(function() return HttpService:JSONDecode(raw or "[]") end)
+    if ok and type(list) == "table" then return list end
+    return {}
+end
+
+local function heliHasMe(model)
+    for _, uid in ipairs(heliPlayerList(model)) do
+        if tostring(uid) == tostring(lp.UserId) then return true end
     end
-    if not active then return false end
+    return false
+end
 
-    local p, s = obj.AbsolutePosition, obj.AbsoluteSize
-    local inset = GuiService:GetGuiInset()
-    local x = p.X + s.X * rnd(0.3, 0.7)
-    local y = p.Y + s.Y * rnd(0.3, 0.7) + inset.Y
+local function currentHeli()
+    local folder = lobbyHeliFolder()
+    if not folder then return nil end
+    for _, h in ipairs(folder:GetChildren()) do
+        if h:IsA("Model") and heliHasMe(h) then return h end
+    end
+    return nil
+end
 
-    pcall(function() mousemoveabs(x, y) end)
-    task.wait(rnd(0.05, 0.15))
-    pcall(function() mouse1click() end)
-    return true
+local function freeHeli()
+    local folder = lobbyHeliFolder()
+    if not folder then return nil end
+    local fallback
+    for _, h in ipairs(folder:GetChildren()) do
+        if h:IsA("Model") and #heliPlayerList(h) == 0 then
+            local maxp = tonumber(h:GetAttribute("MaxPlayers")) or 4
+            if maxp > 0 then
+                fallback = fallback or h
+                -- живой таймер значит, что лобби уже создано и точно пустое
+                if (tonumber(h:GetAttribute("Timer")) or 0) > 0 then return h end
+            end
+        end
+    end
+    return fallback
+end
+
+local function lobbyData(heli)
+    local ok, d = pcall(function() return HttpService:JSONDecode(heli:GetAttribute("Data") or "[]") end)
+    if ok and type(d) == "table" then return d end
+    return {}
+end
+
+local function changeData(name, value)
+    if not Events then return false end
+    return pcall(function()
+        Events.MatchmakingEvent:FireServer("ChangeData", { Name = name, NewValue = value })
+    end)
+end
+
+local function pressSelect()
+    if not Events then return false end
+    return pcall(function() Events.MatchmakingEvent:FireServer("SelectButton") end)
+end
+
+local function boardHeli(model)
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false, "нет персонажа" end
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false, "у вертолёта нет HumanoidRootPart" end
+
+    -- телепорт сразу в сиденье выбранного вертолёта, без промежуточной площадки
+    for _, seat in ipairs(hrp:GetChildren()) do
+        if seat:IsA("Seat") then
+            pcall(function() char:PivotTo(CFrame.new(seat.Position + Vector3.new(0, 3, 0))) end)
+            task.wait(0.1)
+            pcall(function() seat:Sit(hum) end)
+            task.wait(0.6)
+            if hum.Sit then return true end
+        end
+    end
+    return false, "не удалось сесть"
+end
+
+local function joinMatch()
+    if not cfg.autoLobby or Auto.lobbyBusy then return end
+    if not lobbyHeliFolder() then return end
+    Auto.lobbyBusy = true
+
+    local ok, err = pcall(function()
+        local heli = currentHeli()
+        if not heli then
+            heli = freeHeli()
+            if not heli then
+                log("лобби: свободных вертолётов нет, жду")
+                return
+            end
+            log("лобби: сажусь в", heli.Name)
+            local boarded, why = boardHeli(heli)
+            if not boarded then
+                log("лобби: посадка не удалась:", why)
+                return
+            end
+            local t0 = os.clock()
+            while os.clock() - t0 < 6 and not currentHeli() do task.wait(0.2) end
+            heli = currentHeli()
+            if not heli then
+                log("лобби: сервер не подтвердил посадку")
+                return
+            end
+        end
+
+        local list = heliPlayerList(heli)
+        if tostring(list[1]) ~= tostring(lp.UserId) then
+            log("лобби: я не лидер группы, жду")
+            return
+        end
+
+        local chosen, tried
+        for _, m in ipairs({ cfg.map, "Invaded City", "Outskirts", "Wasteland" }) do
+            if m and m ~= "" and (not tried or not tried[m]) then
+                tried = tried or {}
+                tried[m] = true
+                changeData("Map", m)
+                task.wait(0.5)
+                if lobbyData(heli).Map == m then chosen = m; break end
+            end
+        end
+        if not chosen then
+            log("лобби: не удалось выбрать карту")
+            return
+        end
+
+        if lobbyData(heli).FriendsOnly ~= true then
+            changeData("FriendsOnly", true)
+            task.wait(0.35)
+        end
+        if lobbyData(heli).SkipCutscene ~= true then
+            changeData("SkipCutscene", true)
+            task.wait(0.35)
+        end
+
+        if lobbyData(heli).Started ~= true then
+            pressSelect()
+            local t0 = os.clock()
+            while os.clock() - t0 < 5 and lobbyData(heli).Started ~= true do task.wait(0.2) end
+        end
+
+        if lobbyData(heli).Started ~= true then
+            log("лобби: выбор не подтвердился")
+            return
+        end
+
+        task.wait(rnd(0.4, 1.0))
+        pressSelect()
+        log(string.format("лобби: старт матча (карта %s, friend only, skip cutscene)", chosen))
+        -- после Start второй раз кнопку не жмём: ждём перехода в матч
+        Auto.startPressed = os.clock()
+    end)
+
+    Auto.lobbyBusy = false
+    if not ok then log("лобби: ошибка автозахода:", err) end
 end
 
 local function lobbyTick()
     if not cfg.autoLobby then return end
+    if Auto.lobbyBusy then return end
     if os.clock() - Auto.lastLobby < 3 then return end
-    if matchStartedAt() then return end
-
-    local core = lp.PlayerGui:FindFirstChild("CoreGui")
-    local frame = core and core:FindFirstChild("MatchmakingFrame")
-    if not frame then return end
-
-    if not frame.Visible then
-        local side = lp.PlayerGui:FindFirstChild("SideMatchmaking")
-        local btn = side and side:FindFirstChild("SelectButton")
-        if btn then
-            Auto.lastLobby = os.clock()
-            clickObject(btn)
-            log("лобби: открываю выбор карты")
-        end
+    if not lobbyHeliFolder() then
+        Auto.startPressed = nil
         return
     end
+    if workspace:FindFirstChild("GameConfig") then return end
 
-    local holder = frame:FindFirstChild("Main") and frame.Main:FindFirstChild("MapHolder")
-    local mapBtn = holder and holder:FindFirstChild(cfg.map)
-    if mapBtn then
-        Auto.lastLobby = os.clock()
-        clickObject(mapBtn)
-        task.wait(rnd(0.2, 0.5))
-        local buttons = frame:FindFirstChild("ButtonsFrame")
-        local select = buttons and buttons:FindFirstChild("SelectButton")
-        if select then clickObject(select) end
-        log("лобби: выбрал", cfg.map)
+    -- Start уже нажат: пока матч не загрузился, повторно ничего не отправляем
+    if Auto.startPressed then
+        if os.clock() - Auto.startPressed < 60 then return end
+        Auto.startPressed = nil
     end
+
+    Auto.lastLobby = os.clock()
+    task.spawn(joinMatch)
 end
 
 ---------------------------------------------------------------------
@@ -1710,6 +2029,7 @@ end
 
 local After = { token = nil }
 local queueAutoInject   -- назначается ниже, нужен при отправке Rejoin/Lobby
+local findDrop          -- назначается ниже (раздел лута)
 
 local function resultsRemote()
     local ev = Events or (Remotes and Remotes:FindFirstChild("Events"))
@@ -1778,6 +2098,8 @@ local function afterTick()
         MatchEnd.attempts = 0
         MatchEnd.nextAt = nil
         MatchEnd.shown = false
+        MatchEnd.dropWait = nil
+        MatchEnd.dropPos = nil
     end
 
     if cfg.afterMatch == "None" then return end
@@ -1845,6 +2167,34 @@ local function afterTick()
         MatchEnd.phase = "finished"
         log("после матча: ResultsAction не найден")
         return
+    end
+
+    -- не выходим, пока на карте лежат предметы: сначала подбираем их.
+    -- если персонаж не может двигаться (экран наград), ждём не дольше 8 с
+    if cfg.waitDrops and cfg.loot and findDrop then
+        local drop = findDrop()
+        if drop then
+            if not MatchEnd.dropWait then
+                MatchEnd.dropWait = now
+                local char = lp.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                MatchEnd.dropPos = hrp and hrp.Position or nil
+                log("после матча: на карте ещё предметы, жду подбора")
+            end
+            local char = lp.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local moved = (not MatchEnd.dropPos or not hrp)
+                or (hrp.Position - MatchEnd.dropPos).Magnitude > 3
+            if now - MatchEnd.dropWait < 60 and (now - MatchEnd.dropWait < 8 or moved) then
+                return
+            end
+            log("после матча: предметы не подобрались, выхожу")
+            MatchEnd.dropWait = nil
+            MatchEnd.dropPos = nil
+        else
+            MatchEnd.dropWait = nil
+            MatchEnd.dropPos = nil
+        end
     end
 
     MatchEnd.attempts = MatchEnd.attempts + 1
@@ -1946,16 +2296,69 @@ end
 -- Auto-Use абилок у своих башен
 ---------------------------------------------------------------------
 
-local Abilities = { done = {}, nextAt = 0 }
+local Abilities = { nextAt = 0, token = nil, cache = {}, pending = {}, notified = {} }
+
+-- UpdateAbilityAutoUse принимает ИМЯ абилки, а не true/false:
+--   FireServer(uid, "Spear Rush") — включает (повторный вызов выключает).
+-- Состояние сервер пишет в атрибут SharedDataConfig.AutoUseTable (JSON-массив),
+-- поэтому включаем только те абилки, у которых в данных игры AutoUse == true.
+
+-- nil — данных пока нет, {} — авто-абилок нет, {имена...} — что нужно включить
+local function autoUseNames(unit, level)
+    local td = getTowerData()
+    if not td or type(level) ~= "number" or level < 1 then return {} end
+    local key = unit .. "#" .. level
+    if Abilities.cache[key] then return Abilities.cache[key] end
+
+    local okN, count = pcall(function() return td.ReturnLevelCount(unit) end)
+    if not okN or type(count) ~= "number" or count <= 0 then return nil end
+
+    local names = {}
+    pcall(function()
+        for _, ab in ipairs(td.ReturnAbilityList(unit, level) or {}) do
+            local st = td.ReturnAbilityStats(unit, level, ab)
+            if type(st) == "table" and st.AutoUse == true then
+                names[#names + 1] = tostring(ab)
+            end
+        end
+    end)
+    Abilities.cache[key] = names
+    return names
+end
+
+-- что уже включено на башне; nil — башня ещё не готова
+local function enabledAbilities(t)
+    local sdc = t.SharedDataConfig
+    if not sdc then return nil end
+    local ok, raw = pcall(function() return sdc:GetAttribute("AutoUseTable") end)
+    if not ok then return nil end
+    if type(raw) ~= "string" or raw == "" then return {} end
+    local ok2, arr = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not ok2 or type(arr) ~= "table" then return {} end
+    local set = {}
+    for _, name in ipairs(arr) do set[tostring(name)] = true end
+    return set
+end
+
+-- токен матча: GameConfig существует только в матче, JobId меняется при реджойне
+local function abilityMatchToken()
+    if workspace:FindFirstChild("GameConfig") then
+        return game.JobId
+    end
+    return nil
+end
 
 local function abilitiesTick()
-    if not cfg.autoAbilities then return end
-    if os.clock() < Abilities.nextAt then return end
-    Abilities.nextAt = os.clock() + 2.0
-    if not matchStartedAt() then
-        if next(Abilities.done) then Abilities.done = {} end
-        return
+    local token = abilityMatchToken()
+    if token ~= Abilities.token then
+        Abilities.token = token
+        Abilities.pending = {}
+        Abilities.notified = {}
     end
+
+    if not cfg.autoAbilities or not token then return end
+    if os.clock() < Abilities.nextAt then return end
+    Abilities.nextAt = os.clock() + 1.0
 
     local ev = Events or (Remotes and Remotes:FindFirstChild("Events"))
     if ev then Events = ev end
@@ -1967,21 +2370,46 @@ local function abilitiesTick()
     local ok, list = pcall(function() return mod.ReturnAllTowers() end)
     if not ok or type(list) ~= "table" then return end
 
+    local now = os.clock()
     for id, t in pairs(list) do
         if t and t.Owner == lp then
-            -- абилки появляются только на определённом уровне (у Screen Woman — на последнем),
-            -- поэтому шлём заново при каждом изменении уровня башни
+            local unit = tostring(t.Name)
             local lvl = tonumber(t.Level) or 0
-            if Abilities.done[id] ~= lvl then
-                Abilities.done[id] = lvl
-                pcall(function() rem:FireServer(id, true) end)
-                log("auto-use запрос:", tostring(t.Name), "ур.", lvl)
+            local want = autoUseNames(unit, lvl)
+            local have = (want and #want > 0) and enabledAbilities(t) or nil
+
+            if have then
+                for _, ab in ipairs(want) do
+                    local pkey = id .. "|" .. ab
+                    if have[ab] then
+                        Abilities.pending[pkey] = nil
+                    else
+                        local sentAt = Abilities.pending[pkey]
+                        -- 6 с ожидания ответа сервера, иначе рискуем переключить обратно
+                        if not sentAt or (now - sentAt) > 6 then
+                            Abilities.pending[pkey] = now
+                            local fired = pcall(function() rem:FireServer(id, ab) end)
+                            local lkey = pkey .. "@" .. lvl
+                            if fired and not Abilities.notified[lkey] then
+                                Abilities.notified[lkey] = true
+                                log("auto-use:", unit, "ур." .. lvl, "->", ab)
+                            end
+                        end
+                    end
+                end
             end
         end
     end
 end
 
 local function autoTick()
+    -- если после нас загрузилась другая копия хаба — эта должна умереть,
+    -- иначе в PlayerGui остаются два окна и два плейбека
+    if getgenv().__TTD_HUB ~= HUB then
+        if type(HUB.Destroy) == "function" then pcall(HUB.Destroy) end
+        return
+    end
+
     local started = matchStartedAt()
     if started ~= Auto.lastMatch then
         Auto.lastMatch = started
@@ -1989,6 +2417,13 @@ local function autoTick()
         Auto.votePending = false
         Auto.readied = false
         Auto.readyPending = false
+    end
+
+    -- случайно присел на скамейку/стул в матче — встаём, иначе бот стоит
+    if workspace:FindFirstChild("GameConfig") and (Playback.running or cfg.loot) then
+        local char = lp.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum and hum.Sit then standUp(hum) end
     end
 
     local voting = workspace:GetAttribute("DifficultyVoting")
@@ -2007,6 +2442,12 @@ local function autoTick()
     autoPlayTick()
     speedTick()
     abilitiesTick()
+
+    -- держим очередь авто-перезапуска взведённой: телепорт мог её израсходовать
+    if os.clock() - (Auto.lastArm or 0) > 60 then
+        Auto.lastArm = os.clock()
+        if queueAutoInject then pcall(queueAutoInject, true, true) end
+    end
 end
 
 task.spawn(function()
@@ -2021,9 +2462,9 @@ end)
 -- лут: берём любой дроп на карте и возвращаемся на место
 ---------------------------------------------------------------------
 
-local Loot = { busy = false, home = nil }
+local Loot = { busy = false, home = nil, lastPos = nil, lastMoveAt = 0 }
 
-local function findDrop()
+findDrop = function()
     local drops = workspace:FindFirstChild("ItemDrops")
     if not drops then return nil end
     local char = lp.Character
@@ -2071,7 +2512,17 @@ local function lootTick()
     if pos then
         if not Loot.home then Loot.home = hrp.Position end
         Loot.busy = true
+        -- сел на скамейку по пути — встаём
+        if hum.Sit then standUp(hum) end
         hum:MoveTo(pos)
+        -- застряли по пути к дропу — прыгаем
+        if not Loot.lastPos or (hrp.Position - Loot.lastPos).Magnitude > 0.6 then
+            Loot.lastPos = hrp.Position
+            Loot.lastMoveAt = os.clock()
+        elseif os.clock() - (Loot.lastMoveAt or 0) > 1.2 then
+            Loot.lastMoveAt = os.clock()
+            pcall(function() hum.Jump = true end)
+        end
         return
     end
 
@@ -2253,7 +2704,6 @@ end
 
 local buildUI
 local rebuildUI
-local installAutoExec
 
 buildUI = function()
     local WindUI = loadWindUI()
@@ -2344,12 +2794,26 @@ buildUI = function()
         Callback = function(v) cfg.autoPlay = v; markDirty() end,
     })
 
+    mainSec:Toggle({
+        Title = "Ждать деньги без скипа",
+        Desc = "Денег не хватает — ждать сколько нужно и не пропускать шаг (до конца матча)",
+        Value = cfg.waitMoney,
+        Callback = function(v) cfg.waitMoney = v; markDirty() end,
+    })
+
     mainSec:Dropdown({
         Title = "После матча",
         Desc = "Действие на экране наград (без клика по кнопке)",
         Values = { "None", "Lobby", "Rejoin" },
         Value = cfg.afterMatch,
         Callback = function(v) cfg.afterMatch = v; markDirty() end,
+    })
+
+    mainSec:Toggle({
+        Title = "Ждать подбора лута",
+        Desc = "Не выходить из матча, пока на карте лежат предметы (до 60 с)",
+        Value = cfg.waitDrops,
+        Callback = function(v) cfg.waitDrops = v; markDirty() end,
     })
 
     mainSec:Divider()
@@ -2381,7 +2845,8 @@ buildUI = function()
     })
 
     mainSec:Toggle({
-        Title = "Авто-выбор карты в лобби",
+        Title = "Авто-заход в матч",
+        Desc = "Сесть в свободный вертолёт, выбрать карту, включить Friend Only и Skip Cutscene, нажать Select и Start",
         Value = cfg.autoLobby,
         Callback = function(v) cfg.autoLobby = v; markDirty() end,
     })
@@ -2408,39 +2873,69 @@ buildUI = function()
     local cfgList = listConfigs()
     if #cfgList == 0 then cfgList = { cfg.configName or "default" } end
 
+    -- выбор профиля сразу его загружает; флаг защищает от рекурсии,
+    -- если WindUI вызывает Callback из Refresh/Select
+    local cfgSwitching = false
+    local refreshConfigs
+
     local cfgDropdown
     cfgDropdown = cfgTabSec:Dropdown({
         Title = "Профиль",
         Values = cfgList,
         Value = cfg.configName or "default",
-        Callback = function(v) cfg.configName = v end,
+        Callback = function(v)
+            if cfgSwitching then return end
+            if not v or v == cfg.configName then return end
+            cfgSwitching = true
+            task.defer(function()
+                flushSave()
+                local ok, why = loadConfig(v)
+                if ok then
+                    cfgSwitching = false
+                    notify("Конфиг", "Загружен «" .. cfg.configName .. "»")
+                    task.defer(rebuildUI)
+                else
+                    cfgSwitching = false
+                    notify("Конфиг", "Не удалось загрузить «" .. tostring(v) .. "»: " .. tostring(why))
+                    refreshConfigs()
+                end
+            end)
+        end,
     })
 
+    -- поле только задаёт имя для «Сохранить»/«Удалить», активный профиль не меняет
     local cfgInput
     cfgInput = cfgTabSec:Input({
         Title = "Имя профиля",
         Value = cfg.configName or "default",
-        Callback = function(v) cfg.configName = v end,
     })
 
-    local function refreshConfigs()
+    refreshConfigs = function()
         local list = listConfigs()
         if #list == 0 then list = { cfg.configName or "default" } end
+        cfgSwitching = true
         pcall(function() cfgDropdown:Refresh(list) end)
         pcall(function() cfgDropdown:Select(cfg.configName) end)
+        cfgSwitching = false
     end
 
     cfgTabSec:Button({
         Title = "Сохранить конфиг",
         Callback = function()
-            local name = (cfgInput and cfgInput.Value) or cfg.configName
-            if not name or name == "" then name = "default" end
-            cfg.configName = name
-            if saveConfig(name) then
+            local raw = tostring((cfgInput and cfgInput.Value) or cfg.configName or "default")
+            local name = sanitizeConfigName(raw)
+            if name ~= raw and raw ~= "" then
+                notify("Конфиг", "Имя исправлено на «" .. name .. "»")
+            end
+            -- сначала дописываем текущие изменения в текущий профиль,
+            -- чтобы не потерять их при смене имени
+            flushSave()
+            local ok, why = saveConfig(name)
+            if ok then
                 refreshConfigs()
                 notify("Конфиг", "Сохранён «" .. name .. "»")
             else
-                notify("Конфиг", "Не смог сохранить")
+                notify("Конфиг", "Не смог сохранить: " .. tostring(why))
             end
         end,
     })
@@ -2448,12 +2943,14 @@ buildUI = function()
     cfgTabSec:Button({
         Title = "Загрузить конфиг",
         Callback = function()
-            local name = (cfgInput and cfgInput.Value) or cfg.configName
-            if loadConfig(name) then
+            local name = sanitizeConfigName((cfgInput and cfgInput.Value) or cfg.configName)
+            flushSave()
+            local ok, why = loadConfig(name)
+            if ok then
                 notify("Конфиг", "Загружен «" .. name .. "»")
                 task.defer(rebuildUI)
             else
-                notify("Конфиг", "Не найден «" .. tostring(name) .. "»")
+                notify("Конфиг", "«" .. name .. "»: " .. tostring(why))
             end
         end,
     })
@@ -2461,10 +2958,15 @@ buildUI = function()
     cfgTabSec:Button({
         Title = "Удалить конфиг",
         Callback = function()
-            local name = (cfgInput and cfgInput.Value) or cfg.configName
-            deleteConfig(name)
-            refreshConfigs()
-            notify("Конфиг", "Удалён «" .. tostring(name) .. "»")
+            local name = sanitizeConfigName((cfgInput and cfgInput.Value) or cfg.configName)
+            flushSave()
+            local ok, why = deleteConfig(name)
+            if ok then
+                refreshConfigs()
+                notify("Конфиг", "Профиль «" .. name .. "»: " .. tostring(why))
+            else
+                notify("Конфиг", tostring(why))
+            end
         end,
     })
 
@@ -2857,43 +3359,6 @@ buildUI = function()
         end,
     })
 
-    whSec:Divider()
-
-    whSec:Toggle({
-        Title = "Встроенный авто-экзекут",
-        Desc = "Автозапуск хаба при инжекте. Выключи — файл autoexec удалится",
-        Value = cfg.autoExec,
-        Callback = function(v)
-            cfg.autoExec = v
-            markDirty()
-            local ok, info
-            if v then ok, info = installAutoExec() else ok, info = removeAutoExec() end
-            notify("Авто-экзекут", ok and tostring(info) or ("не удалось: " .. tostring(info)))
-        end,
-    })
-
-    whSec:Button({
-        Title = "Установить авто-экзекут",
-        Desc = "Скопировать свежий хаб в autoexec (включает автозапуск)",
-        Callback = function()
-            cfg.autoExec = true
-            markDirty()
-            local ok, info = installAutoExec()
-            notify("Авто-экзекут", ok and ("установлен: " .. tostring(info)) or ("не удалось: " .. tostring(info)))
-        end,
-    })
-
-    whSec:Button({
-        Title = "Удалить авто-экзекут",
-        Desc = "Убрать файл из autoexec (выключает автозапуск)",
-        Callback = function()
-            cfg.autoExec = false
-            markDirty()
-            local ok, info = removeAutoExec()
-            notify("Авто-экзекут", ok and ("удалён: " .. tostring(info)) or ("не удалось: " .. tostring(info)))
-        end,
-    })
-
     ui.window = Window
 end
 
@@ -2907,10 +3372,38 @@ rebuildUI = function()
     end
 end
 
+-- если предыдущий экземпляр оставил окно (гонка после телепорта), убираем его
+do
+    local pg = lp:FindFirstChild("PlayerGui")
+    if pg then
+        for _, g in ipairs(pg:GetChildren()) do
+            if g:IsA("ScreenGui") and g:GetAttribute("__TTD_HUB_UI") then
+                pcall(function() g:Destroy() end)
+            end
+        end
+    end
+end
+
+local guiBefore = {}
+do
+    local pg = lp:FindFirstChild("PlayerGui")
+    if pg then for _, g in ipairs(pg:GetChildren()) do guiBefore[g] = true end end
+end
+
 local uiOk, uiErr = pcall(buildUI)
 if not uiOk then
     log("UI error:", uiErr)
     notify("UI", "Ошибка WindUI: " .. tostring(uiErr))
+end
+
+-- помечаем свои окна, чтобы следующая копия хаба могла их убрать
+do
+    local pg = lp:FindFirstChild("PlayerGui")
+    if pg then
+        for _, g in ipairs(pg:GetChildren()) do
+            if not guiBefore[g] then pcall(function() g:SetAttribute("__TTD_HUB_UI", true) end) end
+        end
+    end
 end
 
 ---------------------------------------------------------------------
@@ -2919,7 +3412,7 @@ end
 
 local AutoInject = { queued = false }
 
-local SELF_CANDIDATES = { "TTD_Hub_Debug.lua", "TTD_MacroHub_v2.lua", "TTD_Hub.lua", "autoexec/TTD_MacroHub.lua", "autoexec/TTD_Hub_Debug.lua" }
+local SELF_CANDIDATES = { "TTD_Hub_Debug.lua", "TTD_MacroHub_old.lua", "TTD_Hub.lua" }
 
 local function findSelfPath()
     for _, path in ipairs(SELF_CANDIDATES) do
@@ -2931,7 +3424,7 @@ local function findSelfPath()
     return nil
 end
 
-queueAutoInject = function(force)
+queueAutoInject = function(force, quiet)
     if AutoInject.queued and not force then return true end
     local q = queue_on_teleport or queueonteleport or queue_on_tp or queueontp
     if type(q) ~= "function" then return false end
@@ -2943,7 +3436,23 @@ queueAutoInject = function(force)
     end
 
     local boot = table.concat({
-        "local ok, src = pcall(function() return readfile(" .. string.format("%q", path) .. ") end)",
+        "if not game:IsLoaded() then game.Loaded:Wait() end",
+        -- несколько копий в очереди телепорта не должны поднять несколько хабов
+        "local lock = 'TTD_Hub/boot.lock'",
+        "local function lastBoot()",
+        "    local ok, v = pcall(readfile, lock)",
+        "    return ok and tonumber(v) or 0",
+        "end",
+        "local now = os.time()",
+        "if now - lastBoot() < 8 then return end",
+        "pcall(writefile, lock, tostring(now))",
+        "local path = " .. string.format("%q", path),
+        "local ok, src",
+        "for _ = 1, 5 do",
+        "    ok, src = pcall(function() return readfile(path) end)",
+        "    if ok and type(src) == 'string' and #src > 5000 then break end",
+        "    task.wait(1)",
+        "end",
         "if ok and type(src) == 'string' and #src > 5000 then",
         "    local fn = loadstring(src)",
         "    if fn then pcall(fn) end",
@@ -2953,99 +3462,12 @@ queueAutoInject = function(force)
     local ok = pcall(q, boot)
     if ok then
         AutoInject.queued = true
-        log("авто-перезапуск после телепорта: очередь на", path)
+        if not quiet then log("авто-перезапуск после телепорта: очередь на", path) end
     end
     return ok
 end
 
 queueAutoInject()
-
----------------------------------------------------------------------
--- встроенный авто-экзекут: копия хаба в папке autoexec
----------------------------------------------------------------------
-
-local AutoExec = { installed = false, queued = false }
-local AUTOEXEC_TARGET = "autoexec/TTD_MacroHub.lua"
-local function autoExecExists()
-    local ok, src = pcall(function() return readfile(AUTOEXEC_TARGET) end)
-    return ok and type(src) == "string" and #src > 5000 and src:find("__TTD_HUB", 1, true) ~= nil
-end
-
-local function hubHasPlayer()
-    local lp = Players.LocalPlayer
-    if not lp then return false end
-    local char = lp.Character
-    if not char then return false end
-    return char:FindFirstChild("HumanoidRootPart") ~= nil
-end
-
-installAutoExec = function()
-    if not cfg.autoExec then return false, "выключено в настройках" end
-
-    -- Сначала убеждаемся, что игрок загрузился (иначе writefile может упасть или написать мусор)
-    local waited = false
-    local tw = tick()
-    while not hubHasPlayer() and tick() - tw < 30 do
-        task.wait(0.5)
-        waited = true
-    end
-    if not hubHasPlayer() then
-        return false, "игрок не загрузился за 30с — авто-экзекут отменён"
-    end
-
-    local path = findSelfPath()
-    if not path then return false, "файл хаба не найденworkspace" end
-    local ok, src = pcall(function() return readfile(path) end)
-    if not ok or type(src) ~= "string" or #src < 5000 then
-        return false, "не удалось прочитать хаб (" .. tostring(#src) .. " байт)"
-    end
-    -- Проверяем, что в хабе есть наш маркер, иначе можем написать мусор
-    if not src:find("__TTD_HUB", 1, true) then
-        return false, "хаб не содержит __TTD_HUB — ничего не записываем"
-    end
-
-    pcall(function() makefolder("autoexec") end)
-    local wok = pcall(function() writefile(AUTOEXEC_TARGET, src) end)
-    if not wok then
-        log("авто-экзекут: writefile ошибка")
-        return false, "writefile не сработал"
-    end
-
-    -- Проверяем, что записалось корректно
-    local ok2, src2 = pcall(function() return readfile(AUTOEXEC_TARGET) end)
-    if not ok2 or not ok2 or #src2 < 5000 then
-        log("авто-экзекут: записанный файл повреждён, удаляем")
-        pcall(function() delfile(AUTOEXEC_TARGET) end)
-        return false, "записанный файл повреждён"
-    end
-
-    AutoExec.installed = true
-    log("авто-экзекут установлен:", AUTOEXEC_TARGET, #src .. " байт")
-    return true, AUTOEXEC_TARGET
-end
-
-removeAutoExec = function()
-    local existed = autoExecExists()
-    local ok = pcall(function() delfile(AUTOEXEC_TARGET) end)
-    AutoExec.installed = false
-    if not existed then return true, "уже отсутствует" end
-    if ok then
-        log("авто-экзекут удалён:", AUTOEXEC_TARGET)
-        return true, "удалён"
-    end
-    return false, "не удалось удалить (файл мог быть открыт)"
-end
-
--- при загрузке: включён — ставим свежую копию, выключен — убираем файл
-task.defer(function()
-    if cfg.autoExec then
-        local ok, info = installAutoExec()
-        if ok then log("авто-экзекут:", info) else log("авто-экзекут не установлен:", info) end
-    else
-        local ok, info = removeAutoExec()
-        log("авто-экзекут выключен:", tostring(info))
-    end
-end)
 
 -- в лобби сразу экипируем юнитов сохранённого макроса
 if cfg.autoEquipUnits and cfg.equipped and findEquipRemote() then
@@ -3093,6 +3515,8 @@ HUB.api = {
             jitterRot = cfg.jitterRot,
             speed = cfg.speed,
             autoAbilities = cfg.autoAbilities,
+            waitMoney = cfg.waitMoney,
+            waitDrops = cfg.waitDrops,
             equipped = cfg.equipped,
             config = cfg.configName,
             solved = HUB.solved,
@@ -3170,11 +3594,6 @@ HUB.api = {
     end,
     lootHome = function() return Loot.home, Loot.busy end,
     autoInject = function() return queueAutoInject and queueAutoInject(true) or false end,
-    autoExec = function() return installAutoExec() end,
-    autoExecRemove = function() return removeAutoExec() end,
-    autoExecStatus = function()
-        return { enabled = cfg.autoExec, exists = autoExecExists(), installed = AutoExec.installed }
-    end,
     webhookTest = function()
         local saved = cfg.webhookOn
         cfg.webhookOn = true
@@ -3211,6 +3630,8 @@ HUB.api = {
     walk = function(x, y, z) return Playback.start({ { Kind = "Move", Pos = { x, y, z } } }) end,
 }
 
+HUB.loading = false
+
 log("hub loaded, stage 2")
 
 ---------------------------------------------------------------------
@@ -3220,6 +3641,7 @@ log("hub loaded, stage 2")
 HUB.Destroy = function()
     if not HUB.alive then return end
     if Recorder.active then pcall(function() Recorder.stop() end) end
+    pcall(flushSave)
     pcall(saveConfig, cfg.configName)
     HUB.alive = false
     Playback.running = false
