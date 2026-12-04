@@ -69,8 +69,31 @@ if not hubWaitPlayer() then
     return
 end
 
-if getgenv().__TTD_HUB and getgenv().__TTD_HUB.Destroy then
-    pcall(getgenv().__TTD_HUB.Destroy)
+-- единственный экземпляр хаба: предыдущий должен умереть целиком, вместе с окном.
+-- Если он ещё грузится (Destroy не назначен), ждём его регистрации, но недолго.
+do
+    local prev = getgenv().__TTD_HUB
+    if prev then
+        if type(prev.Destroy) ~= "function" and prev.loading then
+            local t0 = os.clock()
+            while type(prev.Destroy) ~= "function" and prev.loading and os.clock() - t0 < 10 do
+                task.wait(0.1)
+            end
+        end
+        if type(prev.Destroy) == "function" then pcall(prev.Destroy) end
+        if getgenv().__TTD_HUB == prev then getgenv().__TTD_HUB = nil end
+    end
+
+    -- подчистить окна от «мёртвых» копий, у которых уже нет живого владельца
+    pcall(function()
+        local container = (gethui and gethui()) or Players.LocalPlayer.PlayerGui
+        if not container then return end
+        for _, c in ipairs(container:GetChildren()) do
+            if c:IsA("ScreenGui") and (c.Name == "TTDHubStatus" or c.Name == "WindUI") then
+                pcall(function() c:Destroy() end)
+            end
+        end
+    end)
 end
 
 local lp = Players.LocalPlayer
@@ -78,6 +101,7 @@ local lp = Players.LocalPlayer
 local HUB = {
     version = "stage2",
     alive = true,
+    loading = true,
     solved = 0,
     wrong = 0,
     stats = { placed = 0, upgraded = 0, sold = 0, skipped = 0, errors = 0 },
@@ -2293,6 +2317,13 @@ local function abilitiesTick()
 end
 
 local function autoTick()
+    -- если после нас загрузилась другая копия хаба — эта должна умереть,
+    -- иначе в PlayerGui остаются два окна и два плейбека
+    if getgenv().__TTD_HUB ~= HUB then
+        if type(HUB.Destroy) == "function" then pcall(HUB.Destroy) end
+        return
+    end
+
     local started = matchStartedAt()
     if started ~= Auto.lastMatch then
         Auto.lastMatch = started
@@ -3231,10 +3262,38 @@ rebuildUI = function()
     end
 end
 
+-- если предыдущий экземпляр оставил окно (гонка после телепорта), убираем его
+do
+    local pg = lp:FindFirstChild("PlayerGui")
+    if pg then
+        for _, g in ipairs(pg:GetChildren()) do
+            if g:IsA("ScreenGui") and g:GetAttribute("__TTD_HUB_UI") then
+                pcall(function() g:Destroy() end)
+            end
+        end
+    end
+end
+
+local guiBefore = {}
+do
+    local pg = lp:FindFirstChild("PlayerGui")
+    if pg then for _, g in ipairs(pg:GetChildren()) do guiBefore[g] = true end end
+end
+
 local uiOk, uiErr = pcall(buildUI)
 if not uiOk then
     log("UI error:", uiErr)
     notify("UI", "Ошибка WindUI: " .. tostring(uiErr))
+end
+
+-- помечаем свои окна, чтобы следующая копия хаба могла их убрать
+do
+    local pg = lp:FindFirstChild("PlayerGui")
+    if pg then
+        for _, g in ipairs(pg:GetChildren()) do
+            if not guiBefore[g] then pcall(function() g:SetAttribute("__TTD_HUB_UI", true) end) end
+        end
+    end
 end
 
 ---------------------------------------------------------------------
@@ -3268,6 +3327,15 @@ queueAutoInject = function(force, quiet)
 
     local boot = table.concat({
         "if not game:IsLoaded() then game.Loaded:Wait() end",
+        -- несколько копий в очереди телепорта не должны поднять несколько хабов
+        "local lock = 'TTD_Hub/boot.lock'",
+        "local function lastBoot()",
+        "    local ok, v = pcall(readfile, lock)",
+        "    return ok and tonumber(v) or 0",
+        "end",
+        "local now = os.time()",
+        "if now - lastBoot() < 8 then return end",
+        "pcall(writefile, lock, tostring(now))",
         "local path = " .. string.format("%q", path),
         "local ok, src",
         "for _ = 1, 5 do",
@@ -3450,6 +3518,8 @@ HUB.api = {
     end,
     walk = function(x, y, z) return Playback.start({ { Kind = "Move", Pos = { x, y, z } } }) end,
 }
+
+HUB.loading = false
 
 log("hub loaded, stage 2")
 
