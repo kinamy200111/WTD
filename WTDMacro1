@@ -140,6 +140,11 @@ local cfg = {
     waitDrops = true,         -- перед выходом из матча подобрать оставшиеся предметы
     autoAbilities = true,     -- Auto-Use для башен с абилками
 
+    autoHeat = false,         -- Christmas: включать генератор в бурю
+    heatMaxPrice = 6000,      -- не покупать нагрев дороже этого (Hard: ~3100 на волне 11)
+    heatReserve = 300,        -- не тратить, если после покупки останется меньше
+    heatRadius = 30,          -- радиус, в котором генератор греет юнитов
+
     waitMoney = false,        -- не пропускать шаг, если денег не хватает (ждать до конца матча)
 
     equipped = nil,           -- экипированный макрос
@@ -411,6 +416,10 @@ local function cfgToTable()
         LootRadius = cfg.lootRadius,
         WaitDrops = cfg.waitDrops,
         AutoAbilities = cfg.autoAbilities,
+        AutoHeat = cfg.autoHeat,
+        HeatMaxPrice = cfg.heatMaxPrice,
+        HeatReserve = cfg.heatReserve,
+        HeatRadius = cfg.heatRadius,
         WaitMoney = cfg.waitMoney,
         Equipped = cfg.equipped,
         ConfigName = cfg.configName,
@@ -451,6 +460,10 @@ local function applyConfig(t)
     cfg.lootRadius = math.clamp(n(t.LootRadius, cfg.lootRadius), 5, 200)
     cfg.waitDrops = b(t.WaitDrops, cfg.waitDrops)
     cfg.autoAbilities = b(t.AutoAbilities, cfg.autoAbilities)
+    cfg.autoHeat = b(t.AutoHeat, cfg.autoHeat)
+    cfg.heatMaxPrice = math.clamp(n(t.HeatMaxPrice, cfg.heatMaxPrice), 0, 100000)
+    cfg.heatReserve = math.clamp(n(t.HeatReserve, cfg.heatReserve), 0, 100000)
+    cfg.heatRadius = math.clamp(n(t.HeatRadius, cfg.heatRadius), 5, 200)
     cfg.waitMoney = b(t.WaitMoney, cfg.waitMoney)
     cfg.equipped = s(t.Equipped, cfg.equipped)
     cfg.autoSave = b(t.AutoSave, cfg.autoSave)
@@ -622,6 +635,34 @@ local function getTowerData()
     local ok, m = pcall(require, RS.SharedModules.Libraries.TowerData)
     if ok and m then TowerDataLib = m end
     return TowerDataLib
+end
+
+-- отдельный приоритет абилок (Christmas 2026).
+-- Игра хранит override в атрибуте SharedDataConfig.AbilityTargetting:
+-- JSON-таблица { ["Spear Rush"] = "Boss", ... }. Если записи нет — действует
+-- обычный Targetting башни.
+local AbilityTargettingLib
+local function getAbilityTargetting()
+    if AbilityTargettingLib then return AbilityTargettingLib end
+    local ok, m = pcall(require, RS.SharedModules.Utils.AbilityTargetting)
+    if ok and m then AbilityTargettingLib = m end
+    return AbilityTargettingLib
+end
+
+-- декод с кэшем по строке: атрибут меняется редко, а снапшот зовётся 10 раз в секунду
+local abilityTargetsCache = {}
+local function readAbilityTargets(sdc)
+    if not sdc or typeof(sdc) ~= "Instance" then return {} end
+    local ok, raw = pcall(function() return sdc:GetAttribute("AbilityTargetting") end)
+    if not ok or type(raw) ~= "string" or raw == "" then return {} end
+    local cached = abilityTargetsCache[raw]
+    if cached then return cached end
+    local ok2, arr = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not ok2 or type(arr) ~= "table" then return {} end
+    local out = {}
+    for k, v in pairs(arr) do out[tostring(k)] = tostring(v) end
+    abilityTargetsCache[raw] = out
+    return out
 end
 
 -- текущая экипировка (слоты лобби), из DataLibrary
@@ -866,6 +907,7 @@ local function snapshot()
                 name = t.Name,
                 level = t.Level or 0,
                 targetting = t.Targetting or "First",
+                abilityTargets = readAbilityTargets(t.SharedDataConfig),
                 pos = cf.Position,
                 rot = (math.deg(ry) % 360),
                 placePrice = placePrice,
@@ -1176,6 +1218,17 @@ function Recorder.tick()
             if p.targetting ~= t.targetting then
                 table.insert(events, { kind = "Target", id = id, t = t })
             end
+            for ab, mode in pairs(t.abilityTargets or {}) do
+                if (p.abilityTargets or {})[ab] ~= mode then
+                    table.insert(events, { kind = "AbilityTarget", id = id, t = t, ability = ab, mode = mode })
+                end
+            end
+            -- override снят: эффективным становится обычный Targetting башни
+            for ab in pairs(p.abilityTargets or {}) do
+                if (t.abilityTargets or {})[ab] == nil then
+                    table.insert(events, { kind = "AbilityTarget", id = id, t = t, ability = ab, mode = t.targetting })
+                end
+            end
         end
     end
 
@@ -1238,6 +1291,12 @@ function Recorder.tick()
             addAction({
                 Kind = "Target", Handle = Recorder.handleOf[e.id],
                 Value = e.t.targetting,
+                T = T, Wave = Recorder.wave, WaveTime = waveTime,
+            })
+        elseif e.kind == "AbilityTarget" then
+            addAction({
+                Kind = "AbilityTarget", Handle = Recorder.handleOf[e.id],
+                Ability = e.ability, Value = e.mode,
                 T = T, Wave = Recorder.wave, WaveTime = waveTime,
             })
         elseif e.kind == "Move" then
@@ -1422,14 +1481,58 @@ end
 
 local function doTarget(uid, want)
     local mod = getTowerManager()
-    for _ = 1, 5 do
+    -- режимов теперь бывает 6 (добавился Flying) — крутим с запасом
+    for _ = 1, 7 do
+        local t = mod and mod.FindTowerFromID and mod.FindTowerFromID(uid)
+        if t and t.Targetting == want then return true end
         local ok = pcall(function()
             return Functions.RequestTargettingChange:InvokeServer(uid)
         end)
         if not ok then return false end
         task.wait(0.12)
-        local t = mod and mod.FindTowerFromID and mod.FindTowerFromID(uid)
-        if t and t.Targetting == want then return true end
+    end
+    local t = mod and mod.FindTowerFromID and mod.FindTowerFromID(uid)
+    return t ~= nil and t.Targetting == want
+end
+
+-- приоритет конкретной абилки: RequestAbilityTargetting крутит режим по кругу,
+-- поэтому докручиваем до нужного и проверяем через SharedDataConfig.AbilityTargetting
+local function doAbilityTarget(uid, ability, want)
+    local at = getAbilityTargetting()
+    local rem = Functions and Functions.RequestAbilityTargetting
+    local mod = getTowerManager()
+    if not at or not rem or not ability or not want then return false end
+    if not mod or not mod.FindTowerFromID then return false end
+
+    local function tower()
+        return mod.FindTowerFromID(uid)
+    end
+
+    local t = tower()
+    if not t then return false end
+
+    local okOpt, opts = pcall(function() return at.Options(t.Name, t.Level) end)
+    if okOpt and type(opts) == "table" and not table.find(opts, want) then
+        log("ability target: у", tostring(t.Name), "нет режима", tostring(want), "для", tostring(ability))
+        return false
+    end
+
+    local function current()
+        local tw = tower()
+        if not tw then return nil end
+        local ok, cur = pcall(function()
+            return at.Current(tw.SharedDataConfig, ability, tw.Name, tw.Level)
+        end)
+        return ok and cur or nil
+    end
+
+    if current() == want then return true end
+
+    for _ = 1, 8 do
+        local ok = pcall(function() rem:InvokeServer(uid, ability) end)
+        if not ok then return false end
+        task.wait(0.12)
+        if current() == want then return true end
     end
     return false
 end
@@ -1445,6 +1548,30 @@ local function standUp(hum)
         task.wait(0.2)
     end
     return not hum.Sit
+end
+
+-- спринт: игра сама читает player.Sprint (как для мобилы/геймпада) и даёт
+-- WalkSpeed 16 -> 28, пока персонаж реально идёт. Не трогаем WalkSpeed руками.
+local sprintOwners = {}
+
+local function setSprint(owner, on)
+    if on then
+        if lp:GetAttribute("NoSprint") == true then
+            sprintOwners[owner] = nil
+        else
+            sprintOwners[owner] = true
+        end
+    else
+        sprintOwners[owner] = nil
+    end
+    local want = next(sprintOwners) ~= nil
+    pcall(function()
+        -- GetAttribute возвращает nil, а не false — сравниваем через or false,
+        -- иначе SetAttribute(nil) вызывается каждые полсекунды
+        if (lp:GetAttribute("Sprint") or false) ~= want then
+            lp:SetAttribute("Sprint", want or nil)
+        end
+    end)
 end
 
 local function doMove(a)
@@ -1470,6 +1597,7 @@ local function doMove(a)
     local lastProgress = t0
     local lastPush = t0
     local unsticks = 0
+    setSprint("move", true)
     pcall(function() hum:MoveTo(target) end)
 
     while Playback.running and os.clock() - t0 < timeout do
@@ -1513,6 +1641,7 @@ local function doMove(a)
 
         task.wait(0.08)
     end
+    setSprint("move", false)
     return true
 end
 
@@ -1550,6 +1679,17 @@ local function step(a)
         if not uid then return end
         humanDelay()
         doTarget(uid, a.Value)
+
+    elseif a.Kind == "AbilityTarget" then
+        local uid = Playback.handles[a.Handle]
+        if not uid then
+            log("ability target: нет башни", tostring(a.Handle))
+            return
+        end
+        humanDelay()
+        if not doAbilityTarget(uid, a.Ability, a.Value) then
+            log("ability target:", tostring(a.Ability), "->", tostring(a.Value), "не применился")
+        end
 
     elseif a.Kind == "Move" then
         doMove(a)
@@ -2494,6 +2634,7 @@ local function lootTick()
             Loot.busy = false
             Loot.home = nil
         end
+        setSprint("loot", false)
         return
     end
     if Recorder.active then return end
@@ -2514,6 +2655,7 @@ local function lootTick()
         Loot.busy = true
         -- сел на скамейку по пути — встаём
         if hum.Sit then standUp(hum) end
+        setSprint("loot", true)
         hum:MoveTo(pos)
         -- застряли по пути к дропу — прыгаем
         if not Loot.lastPos or (hrp.Position - Loot.lastPos).Magnitude > 0.6 then
@@ -2529,16 +2671,21 @@ local function lootTick()
     if Loot.busy then
         local home = Loot.home
         if home then
+            setSprint("loot", true)
             hum:MoveTo(home)
             local flat = Vector3.new(hrp.Position.X, home.Y, hrp.Position.Z)
             if (flat - home).Magnitude < 4 then
                 Loot.busy = false
                 Loot.home = nil
+                setSprint("loot", false)
                 hum:MoveTo(hrp.Position)
             end
         else
             Loot.busy = false
+            setSprint("loot", false)
         end
+    else
+        setSprint("loot", false)
     end
 end
 
@@ -2546,6 +2693,239 @@ task.spawn(function()
     while HUB.alive do
         local ok, err = pcall(lootTick)
         if not ok then log("loot error:", err) end
+        task.wait(0.5)
+    end
+end)
+
+---------------------------------------------------------------------
+-- заморозка (Christmas): включаем генератор рядом со своими юнитами
+---------------------------------------------------------------------
+
+local Heat = {
+    busy = false,
+    phase = "idle",       -- idle | walk | hold | return
+    gen = nil,
+    home = nil,
+    lastPos = nil,
+    lastMoveAt = 0,
+    nextTry = 0,
+    lastSkipLog = 0,
+    near = 0,
+    towersAt = 0,
+    towers = {},
+}
+
+local function heatReset()
+    Heat.busy = false
+    Heat.phase = "idle"
+    Heat.gen = nil
+    Heat.home = nil
+    Heat.lastPos = nil
+    setSprint("heat", false)
+end
+
+-- позиции своих поставленных юнитов (кэш на 2 с: ReturnAllTowers не бесплатный)
+local function ownTowerPositions()
+    if os.clock() - (Heat.towersAt or 0) < 2 then return Heat.towers end
+    Heat.towersAt = os.clock()
+    Heat.towers = {}
+    local mod = getTowerManager()
+    if not mod or not mod.ReturnAllTowers then return Heat.towers end
+    local ok, list = pcall(function() return mod.ReturnAllTowers() end)
+    if not ok or type(list) ~= "table" then return Heat.towers end
+    for _, t in pairs(list) do
+        -- Level у базовых башен бывает 0 — фильтровать по нему нельзя
+        if t and t.Owner == lp then
+            local pos
+            if typeof(t.CFrame) == "CFrame" then pos = t.CFrame.Position end
+            if not pos and t.Model then
+                local pp = t.Model.PrimaryPart or t.Model:FindFirstChild("HumanoidRootPart")
+                if pp then pos = pp.Position end
+            end
+            if pos then Heat.towers[#Heat.towers + 1] = pos end
+        end
+    end
+    return Heat.towers
+end
+
+-- генератор может быть BasePart или Model — позиция для расчёта расстояний
+local function genPos(g)
+    if not g then return nil end
+    if g:IsA("BasePart") then return g.Position end
+    local pp = g.PrimaryPart or g:FindFirstChildWhichIsA("BasePart")
+    return pp and pp.Position
+end
+
+local function heatTick()
+    if not cfg.autoHeat then
+        heatReset()
+        Heat.why = "autoHeat off"
+        return
+    end
+    if Recorder.active then Heat.why = "recording"; return end
+
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp or hum.Health <= 0 then Heat.why = "no character"; return end
+
+    -- не мешаем луту и записанному движению
+    if Loot.busy then Heat.why = "loot busy"; return end
+    local cur = Playback.actions[Playback.idx]
+    if Playback.running and cur and cur.Kind == "Move" then Heat.why = "playback move"; return end
+
+    -- по умолчанию не спринтуем; включим только на время ходьбы
+    setSprint("heat", false)
+
+    -- возврат на исходную точку
+    if Heat.phase == "return" and Heat.home then
+        if hum.Sit then standUp(hum) end
+        setSprint("heat", true)
+        hum:MoveTo(Heat.home)
+        local flat = Vector3.new(hrp.Position.X, Heat.home.Y, hrp.Position.Z)
+        if (flat - Heat.home).Magnitude < 4 then
+            hum:MoveTo(hrp.Position)
+            heatReset()
+        end
+        return
+    end
+
+    local blizzard = workspace:GetAttribute("BlizzardUntil")
+    if blizzard == nil then
+        -- буря кончилась: если успели куда-то уйти — возвращаемся
+        if Heat.busy then Heat.phase = "return" end
+        Heat.why = "no blizzard"
+        return
+    end
+
+    if os.clock() < (Heat.nextTry or 0) then Heat.why = "waiting retry"; return end
+
+    local misc = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Misc")
+    local folder = misc and misc:FindFirstChild("Generators")
+    if not folder then Heat.why = "no generators folder"; return end
+
+    -- уже что-то греет — второй генератор не нужен
+    for _, g in ipairs(folder:GetChildren()) do
+        if g:GetAttribute("HeatOn") == true then
+            if Heat.busy then Heat.phase = "return" end
+            Heat.why = "already heating"
+            return
+        end
+    end
+
+    local towers = ownTowerPositions()
+    if #towers == 0 then
+        Heat.why = "no own towers"
+        if os.clock() - (Heat.lastSkipLog or 0) > 30 then
+            Heat.lastSkipLog = os.clock()
+            log("заморозка: своих юнитов нет — генератор не включаю")
+        end
+        return
+    end
+
+    -- генератор, у которого в радиусе больше всего своих юнитов;
+    -- при равенстве — тот, что ближе к персонажу
+    local best, bestNear, bestDist
+    for _, g in ipairs(folder:GetChildren()) do
+        local gp = genPos(g)
+        local p = g:FindFirstChildWhichIsA("ProximityPrompt", true)
+        local price = p and tonumber(p:GetAttribute("PromptPrice"))
+        if gp and p and p.Enabled and price and price > 0 and price <= cfg.heatMaxPrice then
+            local near = 0
+            for _, tp in ipairs(towers) do
+                local flat = Vector3.new(tp.X, gp.Y, tp.Z)
+                if (flat - gp).Magnitude <= cfg.heatRadius then near = near + 1 end
+            end
+            local pd = (Vector3.new(gp.X, hrp.Position.Y, gp.Z) - hrp.Position).Magnitude
+            if near > 0 and (not bestNear or near > bestNear or (near == bestNear and pd < bestDist)) then
+                best, bestNear, bestDist = g, near, pd
+            end
+        end
+    end
+
+    if not best then
+        Heat.why = string.format("no generator with towers within radius %d", cfg.heatRadius)
+        if os.clock() - (Heat.lastSkipLog or 0) > 30 then
+            Heat.lastSkipLog = os.clock()
+            log(string.format("заморозка: ни у одного генератора нет своих юнитов в радиусе %d — пропуск", cfg.heatRadius))
+        end
+        return
+    end
+    Heat.near = bestNear
+
+    local prompt = best:FindFirstChildWhichIsA("ProximityPrompt", true)
+    local price = tonumber(prompt and prompt:GetAttribute("PromptPrice")) or 0
+    if price <= 0 then Heat.why = "price 0"; return end
+    local cash = getCash()
+    if cash < price + cfg.heatReserve then Heat.why = "not enough cash"; return end
+
+    if Heat.gen ~= best then
+        Heat.gen = best
+        Heat.phase = "walk"
+        Heat.home = Heat.home or hrp.Position
+        Heat.lastPos = nil
+    end
+
+    local gp = genPos(best)
+    local function dist()
+        return (Vector3.new(hrp.Position.X, gp.Y, hrp.Position.Z) - gp).Magnitude
+    end
+
+    Heat.busy = true
+
+    if dist() > 9 then
+        -- подходим к генератору; если застряли — прыгаем
+        if hum.Sit then standUp(hum) end
+        local away = Vector3.new(hrp.Position.X - gp.X, 0, hrp.Position.Z - gp.Z)
+        if away.Magnitude < 1 then away = Vector3.new(1, 0, 0) end
+        local target = Vector3.new(gp.X, hrp.Position.Y, gp.Z) + away.Unit * 6
+        setSprint("heat", true)
+        hum:MoveTo(target)
+        if not Heat.lastPos or (hrp.Position - Heat.lastPos).Magnitude > 0.6 then
+            Heat.lastPos = hrp.Position
+            Heat.lastMoveAt = os.clock()
+        elseif os.clock() - (Heat.lastMoveAt or 0) > 1.5 then
+            Heat.lastMoveAt = os.clock()
+            pcall(function() hum.Jump = true end)
+        end
+        return
+    end
+
+    -- рядом: держим E
+    Heat.phase = "hold"
+    setSprint("heat", false)
+    if not prompt or not prompt.Enabled then
+        Heat.gen = nil
+        Heat.nextTry = os.clock() + 15
+        return
+    end
+    pcall(function() prompt:InputHoldBegin() end)
+    task.wait(prompt.HoldDuration + 0.25)
+    pcall(function() prompt:InputHoldEnd() end)
+    task.wait(0.7)
+
+    if best:GetAttribute("HeatOn") == true then
+        local untilv = best:GetAttribute("HeatUntil")
+        local mins = typeof(untilv) == "number" and math.max(0, math.floor((untilv - workspace:GetServerTimeNow()) / 60)) or 0
+        Heat.why = string.format("heating %s (-%d)", best.Name, price)
+        log(string.format("заморозка: генератор включён за %d (юнитов рядом: %d, хватит на ~%d мин)", price, Heat.near, mins))
+        Heat.phase = "return"
+        Heat.nextTry = os.clock() + 3
+    else
+        log("заморозка: генератор не включился, цена", tostring(price))
+        Heat.gen = nil
+        Heat.phase = "walk"
+        Heat.nextTry = os.clock() + 20
+    end
+end
+
+task.spawn(function()
+    local n = 0
+    while HUB.alive do
+        local ok, err = pcall(heatTick)
+        if not ok then log("heat error:", err) end
+        n = n + 1
+        getgenv().__heatTicks = n
         task.wait(0.5)
     end
 end)
@@ -3216,6 +3596,44 @@ buildUI = function()
         Content = "Движение пишется точками, когда персонаж проходит больше «минимального шага». При плейбеке бот идёт по ним через Humanoid:MoveTo. Лут: если на карте что-то упало и игрок никуда не идёт — бот идёт к дропу, подбирает и возвращается на исходную точку.",
     })
 
+    local frostSec = moveTab:Section({ Title = "Заморозка (Christmas)" })
+
+    frostSec:Toggle({
+        Title = "Авто-нагрев генератора",
+        Desc = "В бурю идти к генератору и включать его, если цена допустима",
+        Value = cfg.autoHeat,
+        Callback = function(v) cfg.autoHeat = v; markDirty() end,
+    })
+
+    frostSec:Slider({
+        Title = "Максимальная цена нагрева",
+        Desc = "Не покупать, если генератор дороже (кэш)",
+        Value = { Min = 0, Max = 20000, Default = cfg.heatMaxPrice },
+        Step = 100,
+        Callback = function(v) cfg.heatMaxPrice = v; markDirty() end,
+    })
+
+    frostSec:Slider({
+        Title = "Запас кэша после покупки",
+        Desc = "Покупать только если после этого останется не меньше",
+        Value = { Min = 0, Max = 10000, Default = cfg.heatReserve },
+        Step = 50,
+        Callback = function(v) cfg.heatReserve = v; markDirty() end,
+    })
+
+    frostSec:Slider({
+        Title = "Радиус нагрева юнитов",
+        Desc = "Генератор включаем, только если свой юнит ближе этого радиуса",
+        Value = { Min = 5, Max = 100, Default = cfg.heatRadius },
+        Step = 1,
+        Callback = function(v) cfg.heatRadius = v; markDirty() end,
+    })
+
+    frostSec:Paragraph({
+        Title = "Как это работает",
+        Content = "В бурю (по атрибуту BlizzardUntil) хаб выбирает генератор, рядом с которым есть свои юниты, идёт к нему (со спринтом), удерживает E и проверяет HeatOn. На Medium нагрев держится около 8 минут, на Easy генераторов нет — модуль спит.",
+    })
+
     ---------------------------------------------------------------
     -- Humanizer
     ---------------------------------------------------------------
@@ -3515,6 +3933,10 @@ HUB.api = {
             jitterRot = cfg.jitterRot,
             speed = cfg.speed,
             autoAbilities = cfg.autoAbilities,
+            autoHeat = cfg.autoHeat,
+            heatMaxPrice = cfg.heatMaxPrice,
+            heatReserve = cfg.heatReserve,
+            heatRadius = cfg.heatRadius,
             waitMoney = cfg.waitMoney,
             waitDrops = cfg.waitDrops,
             equipped = cfg.equipped,
@@ -3565,6 +3987,51 @@ HUB.api = {
                 end
                 return t
             end)(),
+        }
+    end,
+    heatInfo = function()
+        local gens = {}
+        -- обновить кэш позиций для отладки (в бою он и так обновляется в heatTick)
+        Heat.towersAt = 0
+        ownTowerPositions()
+        local folder = workspace:FindFirstChild("Map")
+            and workspace.Map:FindFirstChild("Misc")
+            and workspace.Map.Misc:FindFirstChild("Generators")
+        if folder then
+            local towers = Heat.towers or {}
+            for _, g in ipairs(folder:GetChildren()) do
+                local p = g:FindFirstChildWhichIsA("ProximityPrompt", true)
+                local gp = genPos(g)
+                local near = 0
+                if gp then
+                    for _, tp in ipairs(towers) do
+                        if (Vector3.new(tp.X, gp.Y, tp.Z) - gp).Magnitude <= cfg.heatRadius then
+                            near = near + 1
+                        end
+                    end
+                end
+                gens[#gens + 1] = {
+                    name = g.Name,
+                    className = g.ClassName,
+                    pos = gp,
+                    heatOn = g:GetAttribute("HeatOn"),
+                    heatUntil = g:GetAttribute("HeatUntil"),
+                    price = p and p:GetAttribute("PromptPrice"),
+                    enabled = p and p.Enabled,
+                    near = near,
+                }
+            end
+        end
+        return {
+            phase = Heat.phase,
+            busy = Heat.busy,
+            near = Heat.near,
+            why = Heat.why,
+            ticks = getgenv().__heatTicks,
+            towers = #(Heat.towers or {}),
+            radius = cfg.heatRadius,
+            blizzard = workspace:GetAttribute("BlizzardUntil"),
+            generators = gens,
         }
     end,
     play = function(name)
@@ -3646,6 +4113,10 @@ HUB.Destroy = function()
     HUB.alive = false
     Playback.running = false
     Recorder.active = false
+
+    -- снять спринт, иначе персонаж останется с Sprint=true
+    sprintOwners = {}
+    pcall(function() lp:SetAttribute("Sprint", nil) end)
 
     if Captcha.conn then pcall(function() Captcha.conn:Disconnect() end) end
     if overlayGui then pcall(function() overlayGui:Destroy() end) end
