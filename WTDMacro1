@@ -105,8 +105,41 @@ local HUB = {
     solved = 0,
     wrong = 0,
     stats = { placed = 0, upgraded = 0, sold = 0, skipped = 0, errors = 0 },
+    captchaLog = {},      -- кольцевой буфер событий AntiMacro (для разбора флагов)
+    captchaLogMax = 160,
+    flag = { paused = false, until_ = nil, changedAt = nil },
 }
 getgenv().__TTD_HUB = HUB
+
+-- журнал AntiMacro: пишем всё, что прилетает от сервера и что мы отвечаем.
+-- Нужен, чтобы после нового флага посмотреть, что было до него, а не гадать.
+function HUB.alog(kind, text)
+    local srv
+    pcall(function() srv = workspace:GetServerTimeNow() end)
+    local e = {
+        t = os.date("%H:%M:%S"),
+        srv = srv,
+        kind = tostring(kind),
+        text = text and tostring(text) or "",
+    }
+    local l = HUB.captchaLog
+    l[#l + 1] = e
+    while #l > (HUB.captchaLogMax or 160) do
+        table.remove(l, 1)
+    end
+    return e
+end
+
+function HUB.captchaText(n)
+    local l = HUB.captchaLog
+    local from = math.max(1, #l - (n or 40) + 1)
+    local out = {}
+    for i = from, #l do
+        local e = l[i]
+        out[#out + 1] = string.format("%s %-7s %s", e.t, e.kind, e.text)
+    end
+    return table.concat(out, "\n")
+end
 
 ---------------------------------------------------------------------
 -- настройки
@@ -974,6 +1007,24 @@ end
 
 local Captcha = { conn = nil, remote = nil }
 
+-- компактное описание полезной нагрузки капчи (для журнала и логов)
+local function captchaSummary(p)
+    if type(p) ~= "table" then return tostring(p) end
+    local opts = p.Options or p.options
+    local parts = {
+        "id=" .. tostring(p.Id or p.id),
+        "n=" .. tostring(type(opts) == "table" and #opts or "?"),
+        "sec=" .. tostring(p.Seconds),
+    }
+    if p.Style then parts[#parts + 1] = "style=" .. tostring(p.Style) end
+    if p.Tone then parts[#parts + 1] = "tone=" .. tostring(p.Tone) end
+    if p.Shade then parts[#parts + 1] = "shade=" .. tostring(p.Shade) end
+    if p.Glint then parts[#parts + 1] = "glint=" .. tostring(p.Glint) end
+    if p.Target then parts[#parts + 1] = "target=" .. tostring(p.Target) end
+    if p.Tries then parts[#parts + 1] = "tries=" .. tostring(p.Tries) end
+    return table.concat(parts, " ")
+end
+
 local function captchaAnswer(p)
     if type(p) ~= "table" then return end
     local opts = p.Options or p.options
@@ -984,17 +1035,29 @@ local function captchaAnswer(p)
     local style = tonumber(p.Style)
     local tone = tonumber(p.Tone)
     local shade = tonumber(p.Shade)
+    local glint = tonumber(p.Glint)
 
+    -- порядок как в AntiMacroClient: Glint > Shade > Tone > Style
     local idx
-    if shade then
+    local method
+    if glint then
+        local h = ((tonumber(id:sub(6, 6), 16) or 0) * 2
+            + (tonumber(id:sub(21, 21), 16) or 0)
+            + 3) % n
+        idx = (glint - 1 - h) % n + 1
+        method = "glint"
+    elseif shade then
         local a = (tonumber(id:sub(3, 3), 16) or 0) + (tonumber(id:sub(12, 12), 16) or 0) + 2
         idx = (shade - 1 - (a % n)) % n + 1
+        method = "shade"
     elseif tone then
         local h = (tonumber(id:sub(-1), 16) or 0) % n
         idx = (tone - 1 - h) % n + 1
+        method = "tone"
     elseif style then
         local h = (tonumber(id:sub(1, 1), 16) or 0) % 4
         idx = (style - 1 - h) % 4 + 1
+        method = "style"
     end
 
     if not idx then
@@ -1002,12 +1065,14 @@ local function captchaAnswer(p)
         for i, o in ipairs(opts) do
             if o == target or tostring(o) == tostring(target) then
                 idx = i
+                method = "target"
                 break
             end
         end
     end
 
     if not idx then
+        HUB.alog("unsolved", captchaSummary(p))
         log("captcha: не решил", tostring(id))
         return
     end
@@ -1016,13 +1081,18 @@ local function captchaAnswer(p)
     local delay = math.min(7.0 + rnd(-0.7, 0.7), math.max(0.6, limit - 1.5))
     if delay < 0.6 then delay = 0.6 end
 
+    HUB.alog("answer", string.format("idx=%d/%d val=%s via=%s delay=%.1f win=%s",
+        idx, n, tostring(opts[idx]), tostring(method), delay, tostring(p.Seconds)))
+
     task.delay(delay, function()
         local ok = pcall(function() Captcha.remote:FireServer("Answer", id, idx) end)
         if ok then
             HUB.solved = HUB.solved + 1
+            HUB.alog("sent", string.format("%s -> %d", tostring(id), idx))
             log(string.format("captcha -> %d (%.1fс)", idx, delay))
         else
             HUB.wrong = HUB.wrong + 1
+            HUB.alog("sendfail", tostring(id))
             log("captcha: FireServer failed")
         end
     end)
@@ -1030,16 +1100,23 @@ end
 
 local function captchaOnEvent(a, b)
     if type(a) == "table" then
+        HUB.alog("event", "table " .. captchaSummary(a))
         if a.Id or a.Options then captchaAnswer(a) end
     elseif a == "Check" and type(b) == "table" then
+        HUB.alog("check", captchaSummary(b))
         captchaAnswer(b)
     elseif a == "Wrong" then
         HUB.wrong = HUB.wrong + 1
+        HUB.alog("wrong", type(b) == "table" and captchaSummary(b) or tostring(b))
         log("captcha WRONG", tostring(b))
     elseif a == "Passed" then
+        HUB.alog("passed", "")
         log("captcha passed")
     elseif a == "Paused" or a == "Locked" then
+        HUB.alog(string.lower(tostring(a)), type(b) == "table" and captchaSummary(b) or tostring(b))
         log("captcha state:", tostring(a))
+    else
+        HUB.alog("other", tostring(a) .. " | " .. tostring(b))
     end
 end
 
@@ -3830,7 +3907,9 @@ end
 
 local AutoInject = { queued = false }
 
-local SELF_CANDIDATES = { "TTD_Hub_Debug.lua", "TTD_MacroHub_old.lua", "TTD_Hub.lua" }
+-- порядок важен: первым должен идти актуальный файл, иначе после каждого
+-- телепорта будет подниматься старый TTD_Hub_Debug.lua из workspace
+local SELF_CANDIDATES = { "TTD_MacroHub_old.lua", "TTD_Hub/TTD_MacroHub.lua", "TTD_Hub_Debug.lua", "TTD_Hub.lua" }
 
 local function findSelfPath()
     for _, path in ipairs(SELF_CANDIDATES) do
@@ -4095,7 +4174,64 @@ HUB.api = {
         return true
     end,
     walk = function(x, y, z) return Playback.start({ { Kind = "Move", Pos = { x, y, z } } }) end,
+    log = function(n)
+        local l = HUB.captchaLog
+        local from = math.max(1, #l - (n or 40) + 1)
+        local out = {}
+        for i = from, #l do out[#out + 1] = l[i] end
+        return out
+    end,
+    logText = function(n) return HUB.captchaText(n) end,
+    flag = function() return HUB.flag end,
 }
+
+---------------------------------------------------------------------
+-- сторож флагов AntiMacro
+-- RewardsPaused / RewardsBlockedUntil ставит сервер; ловим момент и контекст.
+---------------------------------------------------------------------
+
+local function readFlagState()
+    local paused = lp:GetAttribute("RewardsPaused") == true
+    local until_ = tonumber(lp:GetAttribute("RewardsBlockedUntil"))
+    return paused, until_
+end
+
+local function onFlagChange(which)
+    local paused, until_ = readFlagState()
+    HUB.flag.paused, HUB.flag.until_ = paused, until_
+    HUB.flag.changedAt = os.date("%Y-%m-%d %H:%M:%S")
+
+    local left = 0
+    if until_ then
+        local ok, now = pcall(function() return workspace:GetServerTimeNow() end)
+        left = math.max(0, until_ - (ok and now or os.time()))
+    end
+
+    HUB.alog("flag", string.format("%s paused=%s until=%s left=%.0fs",
+        which, tostring(paused), tostring(until_), left))
+    log(string.format("ANTI-MACRO: %s paused=%s left=%.0fс", which, tostring(paused), left))
+
+    -- Короткая пауза = обычная капча, макро не трогаем.
+    -- Длинная (часы/дни) = реальный флаг: останавливаем плейбек, дальше играть смысла нет.
+    if paused and left > 120 then
+        log("ANTI-MACRO: награды заблокированы — макро остановлен")
+        if HUB.api and HUB.api.stop then pcall(HUB.api.stop) end
+    end
+end
+
+pcall(function()
+    lp:GetAttributeChangedSignal("RewardsPaused"):Connect(function() onFlagChange("RewardsPaused") end)
+    lp:GetAttributeChangedSignal("RewardsBlockedUntil"):Connect(function() onFlagChange("RewardsBlockedUntil") end)
+end)
+
+task.defer(function()
+    local paused, until_ = readFlagState()
+    if paused or until_ then
+        onFlagChange("init")
+    else
+        HUB.alog("init", "флагов нет")
+    end
+end)
 
 HUB.loading = false
 
